@@ -400,6 +400,11 @@ MUTANTS = [
     ("p3e acceptance: criss-cross merged with an arbitrary base", "pgv/core/ancestry.py",
      "        if len(bases) > 1:", "        if False:",
      "tests/integration/test_phase3_acceptance.py::test_7_database_equals_the_merge_commit_fast_forward_update_and_criss_cross"),
+    # --- Phase 4a: non-superuser ---
+    ("p4a: drop database without the non-superuser fallback", "pgv/postgres/connection.py",
+     "            except errors.InsufficientPrivilege:\n                pass",
+     "            except errors.InsufficientPrivilege:\n                raise",
+     "tests/integration/test_drop_database.py::test_drop_succeeds_once_another_roles_session_goes_away"),
 ]
 
 if ARGS.only:

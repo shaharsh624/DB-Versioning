@@ -11,6 +11,7 @@ from pgv.core.worktrees import Workspace, WorktreeMismatchError, database_name_f
 from pgv.errors import BranchMovedError, RepositoryError
 from pgv.postgres.connection import connect
 from pgv.storage.local import LocalObjectStore
+from pgv.postgres.connection import drop_database
 from tests.conftest import ADMIN_DSN
 from tests.integration.oracle import data_fingerprint
 
@@ -102,7 +103,7 @@ def test_a_recreated_database_is_not_mistaken_for_the_worktree(setup):
     ws.commit("main", "first", "me")
     feature, _ = ws.checkout("feature", create=True, from_ref="main")
     with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
-        c.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(feature.database)))
+        drop_database(ADMIN_DSN, feature.database)
         c.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(feature.database)))
     with pytest.raises(WorktreeMismatchError, match="dropped and re-created"):
         ws.commit("feature", "into the wrong database", "me")

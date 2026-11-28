@@ -19,6 +19,7 @@ from pgv.core.worktrees import Workspace, WorktreeMismatchError, database_name_f
 from pgv.errors import BranchMovedError, DiffTooLargeError, RepositoryError
 from pgv.postgres.connection import connect
 from pgv.storage.local import LocalObjectStore
+from pgv.postgres.connection import drop_database
 from tests.conftest import ADMIN_DSN
 from tests.integration.oracle import data_fingerprint
 
@@ -237,7 +238,7 @@ def test_6_uncommitted_work_unreachable_commits_and_impostor_databases_are_prote
     ws.checkout("release", create=True, from_ref="main")
     with psycopg.connect(ADMIN_DSN, autocommit=True) as c:          # replace release's database by an impostor
         name = ws.worktree("release").database
-        c.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+        drop_database(ADMIN_DSN, name)
         c.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
     before = ws.repo.meta.commit_ids(ws.repo.id)
     with pytest.raises(WorktreeMismatchError):
