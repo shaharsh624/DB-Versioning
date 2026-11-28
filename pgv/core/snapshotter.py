@@ -56,6 +56,7 @@ PK_CHANGE_CHECK_LIMIT = 100_000      # rows per side remembered for the PK-chang
 class TableStats:
     rows: int = 0
     inserted: int = 0
+    updated: int = 0          # same key as in the parent, different line
     deleted: int = 0
     chunks: int = 0
     chunks_written: int = 0
@@ -185,6 +186,8 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
                 u = new_uuid()
                 stats.inserted += 1
                 detector.note(detector.inserted, k, line)
+            elif old_lines[k] != line:
+                stats.updated += 1
             uuids.append(u)
         current = set(keys)
         for k, line in old_lines.items():

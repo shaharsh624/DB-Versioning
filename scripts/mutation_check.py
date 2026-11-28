@@ -3,13 +3,19 @@ catch it, and expect that test to FAIL.  The file is always restored.
 
 A test that still passes with the bug planted is not protecting anything.
 
-    .venv\Scripts\python.exe scripts/mutation_check.py
+    .venv\Scripts\python.exe scripts/mutation_check.py              # all mutants (several minutes)
+    .venv\Scripts\python.exe scripts/mutation_check.py -k cli       # only mutants whose name or file matches
 """
+import argparse
 import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
+_args = argparse.ArgumentParser()
+_args.add_argument("root", nargs="?", default=str(Path(__file__).resolve().parent.parent))
+_args.add_argument("-k", dest="only", default="", help="run only mutants whose name or file contains this text")
+ARGS = _args.parse_args()
+ROOT = Path(ARGS.root)
 PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
 
 MUTANTS = [
@@ -201,7 +207,30 @@ MUTANTS = [
      "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s\",\n"
      "                                (commit_id, repo, branch))",
      "tests/integration/test_milestone1_acceptance.py::test_4c_two_writers_really_racing"),
+    # --- CLI and status ---
+    ("status writes objects", "pgv/core/status.py",
+     "        return PutResult(h, not self.inner.exists(h), 0)", "        return self.inner.put(kind, payload)",
+     "tests/integration/test_cli.py::test_status_writes_nothing"),
+    ("updated rows not counted", "pgv/core/snapshotter.py",
+     "            elif old_lines[k] != line:", "            elif False:",
+     "tests/integration/test_cli.py::test_full_workflow"),
+    ("damaged data reported as a refusal", "pgv/cli/main.py",
+     "    return EXIT_DAMAGED if isinstance(exc, _DAMAGED) else EXIT_REFUSED", "    return EXIT_REFUSED",
+     "tests/integration/test_cli.py::test_damaged_objects_exit_with_code_2"),
+    ("verify problems exit 0", "pgv/cli/main.py",
+     "        raise typer.Exit(EXIT_DAMAGED)\n    _guard(run)", "        return\n    _guard(run)",
+     "tests/integration/test_cli.py::test_damaged_objects_exit_with_code_2"),
+    ("password-bearing DSN saved to config", "pgv/cli/config.py",
+     '        return bool(conninfo_to_dict(dsn).get("password"))', "        return False",
+     "tests/integration/test_cli.py::test_passwords_are_never_written_or_printed"),
+    ("restore prints the raw DSN", "pgv/cli/main.py",
+     "into {mask_dsn(target)}:", "into {target}:",
+     "tests/integration/test_cli.py::test_passwords_are_never_written_or_printed"),
 ]
+
+if ARGS.only:
+    MUTANTS = [m for m in MUTANTS if ARGS.only in m[0] or ARGS.only in m[1]]
+    print(f"running {len(MUTANTS)} mutant(s) matching {ARGS.only!r}")
 
 failed = 0
 for name, rel, old, new, test in MUTANTS:
