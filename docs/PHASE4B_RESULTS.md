@@ -1,6 +1,6 @@
 # Phase 4b results: how pgv performs at 1M and 10M rows
 
-Raw numbers: benchmarks/results/phase4_scale_1000000.md and phase4_scale_10000000.md (machine
+Raw numbers: benchmarks/results/phase4_scale_1000000.md (machine
 details are in each file: Windows 11, 8 CPUs, 15.8 GB RAM; PostgreSQL 16.14 in Docker Desktop with
 8 CPUs / 7.7 GB). Script: benchmarks/phase4_scale.py. Every step ran in its own process, so the
 memory figures are per step.
@@ -9,17 +9,23 @@ memory figures are per step.
 
 | | 1M rows (158 MB database) | 10M rows | Verdict |
 |---|---:|---:|---|
-| first commit | 16 s | see file | about 4x slower than the Phase 0 sandbox; see 3.2 |
-| commit with nothing / almost nothing changed | **33-40 s** | see file | **anomaly, explained in 3.1** |
-| commit after a scattered 0.1% change / a 1% append | 13-14 s | see file | |
-| status, diff of a working database | 6-7 s | see file | |
-| diff of two commits | 1.6 s | see file | reads only differing chunks, as designed |
-| restore, checkout of a new branch | 6.5 s | see file | about 4x the sandbox (Docker networking) |
-| merge (small changes on both sides) | 30 s | see file | load + capture + in-place update, as predicted |
-| in-place update (fast-forward) | 13 s | see file | 2x a restore: indexes stay in place while loading |
-| gc | 0.5 s | see file | cheap |
-| doctor (verify every reachable commit) | 27 s | see file | repeats work, see 4 |
-| **peak memory, any step** | **40-61 MB, merge 110 MB** | see file | **flat: the streaming design holds** |
+| first commit | 16 s | 88.7 s (12,959 chunks, 466 MB) | 10x the data, 5.5x the time; see below |
+| commit with nothing / almost nothing changed | **33-40 s** | not measured | **anomaly, explained in 3.1** |
+| commit after a scattered 0.1% change / a 1% append | 13-14 s | not measured | |
+| status, diff of a working database | 6-7 s | not measured | |
+| diff of two commits | 1.6 s | not measured | reads only differing chunks, as designed |
+| restore, checkout of a new branch | 6.5 s | not measured | about 4x the sandbox (Docker networking) |
+| merge (small changes on both sides) | 30 s | not measured | load + capture + in-place update, as predicted |
+| in-place update (fast-forward) | 13 s | not measured | 2x a restore: indexes stay in place while loading |
+| gc | 0.5 s | not measured | cheap |
+| doctor (verify every reachable commit) | 27 s | not measured | repeats work, see 4 |
+| **peak memory, any step** | **40-61 MB, merge 110 MB** | 65 MB (first commit) | **flat: the streaming design holds** |
+
+**10M was stopped at the user's request after the first commit** (the full run would have taken
+roughly 30-45 minutes); only that row exists, and its databases and object store were removed.
+That one row already says something: 10x the data took 5.5x the time and the same memory, because
+the chunk-size rule (decision 10) makes chunks larger as tables grow (2.6x as many files for 10x the
+rows), so the per-file costs (fsync, antivirus scan) grow slower than the data.
 
 ## 2. What is good
 
@@ -66,7 +72,7 @@ the 2-4x that E6 measured for "constraints first".
 | B | `doctor` verifies each object once, not once per commit that uses it | 27 s -> about the cost of one full verify | small |
 | C | In-place reload drops and re-creates indexes and keys around the load, like restore | update/fast-forward/merge's last step ~2x faster | small (same DDL code as restore) |
 | D | Pack files: many chunks per file (like git's packs) | far fewer fsyncs and files to scan | large: new storage format, GC must repack; only if A-C are not enough |
-| E | Merge without the full scratch reload | merge ~30 s -> a few seconds for small changes | large: validation must then be done differently; wait for 10M numbers |
+| E | Merge without the full scratch reload | merge ~30 s -> a few seconds for small changes | large: validation must then be done differently; worth measuring at 10M first |
 | - | Excluding the object-store folder from Defender real-time scanning | removes 3.1 on this machine | **your decision, not code**: it is a security trade-off on your computer, so pgv will not do it; documented as an option |
 
 Not proposed: parallel capture (decision 42's candidate). The capture is not the bottleneck in these
