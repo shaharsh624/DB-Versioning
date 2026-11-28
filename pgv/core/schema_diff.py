@@ -1,0 +1,91 @@
+"""Schema diff: what changed between two captured schemas (decision 24).
+
+Objects are matched by NAME.  Two snapshots cannot tell a rename from a drop
+plus an add, so a renamed table or column is reported as removed + added (and
+the report says so).  The result is a readable list of changes, not an SQL
+migration script.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+
+from pgv.postgres.schema import Column, Schema, Sequence, Table
+
+RENAME_NOTE = ("renames cannot be detected from two snapshots: a renamed table or column "
+               "appears as removed + added")
+
+
+@dataclass(frozen=True, order=True)
+class SchemaChange:
+    what: str          # enum | sequence | table | column | constraint | index | primary key | column order
+    name: str          # e.g. "staff", "staff.email", "staff.staff_pkey"
+    change: str        # added | removed | changed
+    detail: str = ""
+
+    def __str__(self) -> str:
+        sign = {"added": "+", "removed": "-", "changed": "~"}[self.change]
+        return f"{sign} {self.what} {self.name}" + (f": {self.detail}" if self.detail else "")
+
+
+def _field_changes(old: object, new: object, skip: tuple[str, ...] = ("name",)) -> list[str]:
+    out = []
+    for f in fields(old):                         # type: ignore[arg-type]
+        if f.name in skip:
+            continue
+        a, b = getattr(old, f.name), getattr(new, f.name)
+        if a != b:
+            out.append(f"{f.name} {a!r} -> {b!r}")
+    return out
+
+
+def _keyed(old: dict, new: dict, what: str, prefix: str, out: list[SchemaChange], compare) -> None:
+    for name in sorted(set(old) - set(new)):
+        out.append(SchemaChange(what, prefix + name, "removed"))
+    for name in sorted(set(new) - set(old)):
+        out.append(SchemaChange(what, prefix + name, "added"))
+    for name in sorted(set(old) & set(new)):
+        detail = compare(old[name], new[name])
+        if detail:
+            out.append(SchemaChange(what, prefix + name, "changed", detail))
+
+
+def _seq_detail(a: Sequence, b: Sequence) -> str:
+    return "; ".join(_field_changes(a, b))
+
+
+def _col_detail(a: Column, b: Column) -> str:
+    return "; ".join(_field_changes(a, b))
+
+
+def _table_changes(a: Table, b: Table, out: list[SchemaChange]) -> None:
+    t = a.name
+    _keyed({c.name: c for c in a.columns}, {c.name: c for c in b.columns}, "column", f"{t}.", out, _col_detail)
+    common_a = [c.name for c in a.columns if c.name in {x.name for x in b.columns}]
+    common_b = [c.name for c in b.columns if c.name in {x.name for x in a.columns}]
+    if common_a != common_b:
+        out.append(SchemaChange("column order", t, "changed", f"{common_a} -> {common_b}"))
+    if a.pk != b.pk:
+        out.append(SchemaChange("primary key", t, "changed",
+                                f"{a.pk} -> {b.pk} (record identities do not carry over to a new key column)"))
+    _keyed({c.name: c for c in a.constraints}, {c.name: c for c in b.constraints}, "constraint", f"{t}.", out,
+           lambda x, y: "" if (x.kind, x.definition) == (y.kind, y.definition)
+           else f"{x.definition} -> {y.definition}")
+    _keyed({i.name: i for i in a.indexes}, {i.name: i for i in b.indexes}, "index", f"{t}.", out,
+           lambda x, y: "" if x.definition == y.definition else f"{x.definition} -> {y.definition}")
+
+
+def schema_diff(old: Schema, new: Schema) -> list[SchemaChange]:
+    """Every difference from `old` to `new`, sorted, deterministic."""
+    out: list[SchemaChange] = []
+    if old.name != new.name:
+        out.append(SchemaChange("schema", old.name, "changed", f"name {old.name!r} -> {new.name!r}"))
+    _keyed(old.enums, new.enums, "enum", "", out,
+           lambda a, b: "" if a == b else f"labels {list(a)} -> {list(b)}")
+    _keyed(old.sequences, new.sequences, "sequence", "", out, _seq_detail)
+    for name in sorted(set(old.tables) - set(new.tables)):
+        out.append(SchemaChange("table", name, "removed"))
+    for name in sorted(set(new.tables) - set(old.tables)):
+        out.append(SchemaChange("table", name, "added"))
+    for name in sorted(set(old.tables) & set(new.tables)):
+        _table_changes(old.tables[name], new.tables[name], out)
+    return out

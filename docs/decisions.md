@@ -23,3 +23,11 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 16 | Stream pieces to disk instead of building whole tables in memory (about 0.4 KB of Python memory per row) | Approved, required for Phase 1 (E7) |
 | 17 | Stamp the PostgreSQL major version in each commit; verify the fingerprint after every restore | Approved, version stamp built (step A) |
 | 18 | Optional fast path: keep a template database per commit, `CREATE DATABASE ... TEMPLATE` (0.13-0.30 s per 119 MB) | Open, Phase 4 |
+| 19 | Commit parent = the working database's BASE commit; publish only if the branch is still at that base (fixes a lost update when two databases commit to one branch) | Approved (Phase 2) (Phase 2 spec section 0) |
+| 20 | One PostgreSQL database per branch; checkout switches databases, never re-restores over one | Approved (Phase 2) |
+| 21 | pgv creates working databases on a configured server, default name `<repo>_<branch>` | Approved (Phase 2) |
+| 22 | A worktree is bound to its database's OID; a re-created database is refused | Approved (Phase 2) |
+| 23 | Uncommitted-work protection for checkout, worktree remove and branch delete | Approved (Phase 2) |
+| 24 | Schema diff is a readable report only; no SQL migration generation in Phase 2 | Approved (Phase 2) |
+| 25 | Data diff matches rows by record UUID, reads only chunks that differ, limit 1M changed rows | Approved (Phase 2) |
+| 26 | `commit --branch` removed: a worktree commits only to its own branch | Approved (Phase 2) |

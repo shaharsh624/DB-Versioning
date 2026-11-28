@@ -7,7 +7,7 @@ import threading
 import psycopg
 import pytest
 
-from pgv.core.metadata import MetadataStore
+from pgv.core.metadata import MIGRATIONS, MetadataStore
 from pgv.core.repository import Repository, safe_error
 from pgv.errors import (
     BranchMovedError, ChunkTooLargeError, NothingToCommitError, ObjectNotFoundError, RepositoryError,
@@ -69,7 +69,7 @@ def test_migrate_is_idempotent_and_safe_to_run_concurrently(meta):
     for t in threads:
         t.join()
     assert errors == []
-    assert meta.migrate() == meta.schema_version() == 1
+    assert meta.migrate() == meta.schema_version() == len(MIGRATIONS)
 
 
 def test_commit_history_is_append_only(repo, source, meta):

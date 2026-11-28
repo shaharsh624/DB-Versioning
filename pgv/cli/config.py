@@ -1,14 +1,20 @@
 """The working-directory configuration: <dir>/.pgv/config.toml.
 
-It records WHICH repository this folder uses (name, schema, object-store path)
-and, optionally, connection strings.  A connection string is written to the
-file ONLY if it contains no password: passwords never touch the disk.  When a
-DSN has a password, give it each time with a flag or an environment variable
-(PGV_SOURCE_DSN, PGV_META_DSN), or put the password in PostgreSQL's own
-password file (pgpass.conf on Windows) and use a DSN without it.
+It records WHICH repository this folder uses (name, schema, object-store path),
+which working database ("worktree", i.e. branch) the folder is on, and,
+optionally, connection strings.  A connection string is written to the file
+ONLY if it contains no password: passwords never touch the disk.  When a DSN
+has a password, give it each time with a flag or an environment variable, or
+put the password in PostgreSQL's own password file (pgpass.conf on Windows)
+and use a DSN without it.
 
-Lookup order for every connection string: command-line flag, then
-environment variable, then the config file.
+Connection strings:
+  server    any connection to the server holding the working databases (the
+            server of the database given to `init`); pgv swaps the database
+            name per worktree.  Flag --server, env PGV_SERVER_DSN (Phase 1's
+            PGV_SOURCE_DSN is still accepted), or the config file.
+  metadata  the metadata database.  Flag --meta, env PGV_META_DSN, or config.
+Lookup order: flag, then environment, then the config file.
 """
 from __future__ import annotations
 
@@ -24,7 +30,8 @@ from pgv.errors import PgvError
 
 CONFIG_DIR = ".pgv"
 CONFIG_FILE = "config.toml"
-ENV_SOURCE = "PGV_SOURCE_DSN"
+ENV_SERVER = "PGV_SERVER_DSN"
+ENV_SOURCE = "PGV_SOURCE_DSN"          # Phase 1 name, still accepted for the server
 ENV_META = "PGV_META_DSN"
 
 
@@ -45,8 +52,9 @@ class Config:
     name: str
     schema: str
     store: str                   # object-store folder, relative to .pgv/ unless absolute
-    source_dsn: str | None = None
+    server_dsn: str | None = None
     metadata_dsn: str | None = None
+    worktree: str = "main"       # the branch whose working database this folder uses
 
     @property
     def store_path(self) -> Path:
@@ -63,13 +71,14 @@ def _toml_str(value: str) -> str:
 
 
 def save(cfg: Config) -> None:
-    for what, dsn in (("source", cfg.source_dsn), ("metadata", cfg.metadata_dsn)):
+    for what, dsn in (("server", cfg.server_dsn), ("metadata", cfg.metadata_dsn)):
         if dsn is not None and has_password(dsn):
             raise ConfigError(f"refusing to write a {what} connection string with a password to {cfg.path}")
     lines = ["# pgv working-directory configuration (never contains passwords)", "[repository]",
-             f"name = {_toml_str(cfg.name)}", f"schema = {_toml_str(cfg.schema)}", f"store = {_toml_str(cfg.store)}"]
-    if cfg.source_dsn:
-        lines.append(f"source_dsn = {_toml_str(cfg.source_dsn)}")
+             f"name = {_toml_str(cfg.name)}", f"schema = {_toml_str(cfg.schema)}", f"store = {_toml_str(cfg.store)}",
+             f"worktree = {_toml_str(cfg.worktree)}"]
+    if cfg.server_dsn:
+        lines.append(f"server_dsn = {_toml_str(cfg.server_dsn)}")
     if cfg.metadata_dsn:
         lines.append(f"metadata_dsn = {_toml_str(cfg.metadata_dsn)}")
     cfg.path.parent.mkdir(parents=True, exist_ok=True)
@@ -86,13 +95,15 @@ def load(root: Path) -> Config:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))["repository"]
         return Config(root, data["name"], data["schema"], data["store"],
-                      data.get("source_dsn"), data.get("metadata_dsn"))
+                      data.get("server_dsn", data.get("source_dsn")),      # Phase 1 files used source_dsn
+                      data.get("metadata_dsn"), data.get("worktree", "main"))
     except (tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
         raise ConfigError(f"{path} is not a valid pgv configuration: {exc}") from None
 
 
-def pick_dsn(flag: str | None, env_name: str, configured: str | None, what: str) -> str:
-    dsn = flag or os.environ.get(env_name) or configured
+def pick_dsn(flag: str | None, env_names: str | tuple[str, ...], configured: str | None, what: str) -> str:
+    names = (env_names,) if isinstance(env_names, str) else env_names
+    dsn = flag or next((os.environ[n] for n in names if os.environ.get(n)), None) or configured
     if not dsn:
-        raise ConfigError(f"no {what} connection string: pass it as an option or set {env_name}")
+        raise ConfigError(f"no {what} connection string: pass it as an option or set {names[0]}")
     return dsn
