@@ -41,10 +41,10 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 34 | Fast-forward when ours is an ancestor of theirs; `--no-ff` forces a merge commit | Approved (Phase 3) |
 | 35 | Merge refuses FKs to non-primary-key columns, and dirty or stale working databases | Approved (Phase 3) |
 | 36 | Phase 0 in-memory merge code retired only after Phase 3 reproduces its scenarios (user asked then) | Done: retired 2026-11-28 after the user's go-ahead (pgv/identity, merge/data_merge.py, postgres/restore.py and their tests); scenarios covered by Phase 3 tests |
-| 37 | Phase 4 split into sub-phases 4a reliability, 4b measurement and scale, 4c breadth, 4d identity tracking, 4e remote; each approved separately; 4a and 4b first | Proposed (Phase 4 spec) |
-| 38 | GC: mark from branches and worktree bases; sweep unreachable objects older than 24 h; GC lock (shared for writers, exclusive for gc); reused objects refresh their file time; `gc` reports, `gc --apply` deletes | Proposed |
-| 39 | `pgv doctor` reports crash leftovers; `--repair` only marks abandoned operations, deletes old temp files and drops recorded scratch databases | Proposed |
-| 40 | Long captures: progress output, optional `--timeout`, warning after 10 minutes, Ctrl-C safe | Proposed |
-| 41 | Tests run as a non-superuser role (LOGIN, CREATEDB); an admin connection only for setup that needs it | Proposed |
-| 42 | Benchmarks at 1M and 10M rows for every command; optimisations proposed one by one from the numbers | Proposed |
-| 43 | `pgv rechunk TABLE` (explicit one-table rewrite with a new width) only if 4b shows the need | Proposed |
+| 37 | Phase 4 split into sub-phases 4a reliability, 4b measurement and scale, 4c breadth, 4d identity tracking, 4e remote; each approved separately; 4a and 4b first | Approved (Phase 4) |
+| 38 | GC: mark from branches and worktree bases; sweep unreachable objects older than 24 h; GC lock (shared for writers, exclusive for gc); reused objects refresh their file time; `gc` reports, `gc --apply` deletes | Approved (Phase 4) |
+| 39 | `pgv doctor` reports crash leftovers; `--repair` only marks abandoned operations, deletes old temp files and drops recorded scratch databases | Approved (Phase 4) |
+| 40 | Long captures: progress output, optional `--timeout`, warning after 10 minutes, Ctrl-C safe | Approved (Phase 4) |
+| 41 | Tests run as a non-superuser role (LOGIN, CREATEDB); an admin connection only for setup that needs it | Approved (Phase 4) |
+| 42 | Benchmarks at 1M and 10M rows for every command; optimisations proposed one by one from the numbers | Approved (Phase 4) |
+| 43 | `pgv rechunk TABLE` (explicit one-table rewrite with a new width) only if 4b shows the need | Approved (Phase 4) |

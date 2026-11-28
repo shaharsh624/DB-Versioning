@@ -1,7 +1,7 @@
 # Phase 4 specification (reliability and scale)
 
-STATUS (2026-11-28): **PROPOSED, awaiting the user's approval.** Nothing in this file is built yet.
-New decisions 37-43 are listed in section 7 and in docs/decisions.md as "Proposed".
+STATUS (2026-11-28): **APPROVED by the user** (decisions 37-43). 4a being built on branch `phase-4`.
+Decisions 37-43 are listed in section 7 and in docs/decisions.md as "Approved (Phase 4)".
 
 plan.md section 13, Phase 4: crash recovery; garbage collection by object reachability; large-table
 chunking benchmarks; more PostgreSQL types and schema objects; optional trigger/logical-decoding
