@@ -64,6 +64,24 @@ def mask_dsn(dsn: str) -> str:
     return make_conninfo(**{k: v for k, v in params.items() if v is not None})
 
 
+def database_identity(conn: psycopg.Connection) -> tuple[str, str, int]:
+    """(server id, database name, database OID) of the connected database.
+
+    The server id is the cluster's system identifier, a random number chosen
+    when the server was first created (initdb), so it is unique per server.
+    OIDs are unique only within one server, and a dropped and re-created
+    database gets a new one (decision 22)."""
+    try:
+        with conn.transaction():
+            sysid = conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0]
+        server = f"pg:{sysid}"
+    except psycopg.errors.InsufficientPrivilege:
+        server = f"host:{conn.info.host}:{conn.info.port}"     # weaker fallback
+    name, oid = conn.execute("SELECT datname, oid FROM pg_database WHERE datname = current_database()").fetchone()
+    conn.commit()
+    return server, name, int(oid)
+
+
 def server_major(conn: psycopg.Connection) -> int:
     """PostgreSQL major version of the server, e.g. 16 for 16.14."""
     return conn.info.server_version // 10000

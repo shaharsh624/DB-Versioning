@@ -31,17 +31,19 @@ from uuid import UUID
 import psycopg
 
 from pgv.core.manifest import Commit, decode_commit, encode_commit, encode_manifest
-from pgv.core.metadata import MetadataStore, RepositoryInfo
+from pgv.core.metadata import MetadataStore, RepositoryInfo, Worktree
 from pgv.core.restorer import RestoreResult, load_commit, restore
 from pgv.core.snapshotter import DEFAULT_MAX_CHUNK_BYTES, SnapshotResult, TableStats, snapshot
 from pgv.core.status import StatusReport, status as compute_status
 from pgv.core.verify import VerifyReport, verify_commit
-from pgv.errors import NothingToCommitError, ObjectNotFoundError, RepositoryError
-from pgv.postgres.connection import connect, consistent_read, server_major
+from pgv.errors import BranchMovedError, NothingToCommitError, ObjectNotFoundError, RepositoryError
+from pgv.postgres.connection import connect, consistent_read, database_identity, server_major
 from pgv.postgres.schema import capture_schema
 from pgv.storage.object_store import ObjectKind, ObjectStore, is_object_hash
 
 log = logging.getLogger("pgv")
+
+HEAD = object()          # "the branch's current head", as opposed to an explicit base commit
 
 
 @dataclass
@@ -76,9 +78,13 @@ class Repository:
         The database is inspected FIRST: if it cannot be versioned, the error
         lists every problem and no repository is created."""
         meta.migrate()
-        with connect(source_dsn) as conn, consistent_read(conn):
-            warnings = capture_schema(conn, schema).warnings     # raises UnsupportedSchemaError
-        info = meta.create_repository(name, store_uri, schema)
+        with connect(source_dsn) as conn:
+            server_id, database, oid = database_identity(conn)
+            with consistent_read(conn):
+                warnings = capture_schema(conn, schema).warnings     # raises UnsupportedSchemaError
+        # The database itself becomes the first working database, on branch main (Phase 2).
+        first = Worktree("main", server_id, database, oid, None, created_by_pgv=False)
+        info = meta.create_repository(name, store_uri, schema, worktree=first)
         log.info("repository %s created (id %s)", name, info.id)
         return cls(meta, store, info), warnings
 
@@ -105,13 +111,22 @@ class Repository:
 
     # -- commit --------------------------------------------------------------------
     def commit(self, source_dsn: str, message: str, author: str, branch: str = "main", *,
+               base: str | None | object = HEAD, worktree: str | None = None,
                allow_empty: bool = False, max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
                _before_publish: Callable[[], None] | None = None) -> CommitResult:
+        """Commit the database at `source_dsn` onto `branch`.
+
+        `base` is the commit the database's content came from (decision 19).
+        It becomes the parent, and the commit is published only if `branch` is
+        still at `base`.  Working databases always pass it (see worktrees.py).
+        The default, HEAD, means "whatever the branch points at now": correct
+        only when ONE database ever feeds the branch (Phase 1 usage)."""
         if not message.strip():
             raise RepositoryError("a commit message is required")
         op = self.meta.start_operation(self.id, "commit", f"branch={branch}")
         try:
-            result = self._commit(source_dsn, message, author, branch, allow_empty, max_chunk_bytes, _before_publish)
+            result = self._commit(source_dsn, message, author, branch, base, worktree, allow_empty,
+                                  max_chunk_bytes, _before_publish)
         except NothingToCommitError:
             self._finish(op, "done", "nothing to commit")
             raise
@@ -123,8 +138,16 @@ class Repository:
                  result.objects_written, result.bytes_written)
         return result
 
-    def _commit(self, source_dsn, message, author, branch, allow_empty, max_chunk_bytes, before_publish):
+    def _commit(self, source_dsn, message, author, branch, base, worktree, allow_empty, max_chunk_bytes,
+                before_publish):
         head = self.head(branch)
+        if base is not HEAD and base != head:
+            raise BranchMovedError(
+                f"branch {branch!r} is at {head[:12] if head else 'nothing'}, but this database's content comes from "
+                f"{base[:12] if base else 'nothing'}: committing it would undo the newer commits. Nothing was "
+                f"published. Bringing a database up to date needs a merge (Phase 3); for now check out the "
+                f"branch into a new database.")
+        head = head if base is HEAD else base          # from here on: the parent
         parent_manifest = load_commit(self.store, head).manifest if head else None
         with connect(source_dsn) as conn:
             pg_major = server_major(conn)
@@ -143,7 +166,7 @@ class Repository:
                                       f"(first: {missing[0]}); nothing was published")
         if before_publish is not None:
             before_publish()                       # test hook: simulate a crash or a racing writer here
-        self.meta.publish(self.id, c.hash, commit, branch, expected=head)
+        self.meta.publish(self.id, c.hash, commit, branch, expected=head, worktree=worktree)
         return CommitResult(c.hash, head, branch, snap.warnings, snap.tables,
                             snap.objects_written + int(m.created) + int(c.created),
                             snap.bytes_written + m.stored_bytes + c.stored_bytes)
@@ -181,9 +204,10 @@ class Repository:
         log.info("restored %s (%d tables, %d rows)", commit[:12], result.tables, result.rows)
         return result
 
-    def status(self, source_dsn: str, branch: str = "main") -> StatusReport:
-        """What a commit to `branch` would change right now (writes nothing)."""
-        head = self.head(branch)
+    def status(self, source_dsn: str, branch: str = "main", base: str | None | object = HEAD) -> StatusReport:
+        """What a commit to `branch` would change right now (writes nothing),
+        compared with `base` (default: the branch head)."""
+        head = self.head(branch) if base is HEAD else base
         parent = load_commit(self.store, head).manifest if head else None
         with connect(source_dsn) as conn:
             return compute_status(conn, self.store, self.info.schema_name, head, parent)

@@ -112,7 +112,24 @@ CREATE TRIGGER commit_parents_no_truncate BEFORE TRUNCATE ON pgv_meta.commit_par
     FOR EACH STATEMENT EXECUTE FUNCTION pgv_meta.refuse_change();
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1,)       # MIGRATIONS[i] brings the database to version i + 1
+_V2 = r"""
+-- Phase 2: working databases ("worktrees"), one per branch (decision 20).
+CREATE TABLE pgv_meta.worktrees (
+    repository_id  uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    branch         text NOT NULL CHECK (branch <> ''),
+    server_id      text NOT NULL,         -- which PostgreSQL server (its system identifier)
+    database       text NOT NULL,
+    database_oid   bigint NOT NULL,       -- a re-created database gets a new OID (decision 22)
+    base_commit    text,                  -- the commit this database's content came from (decision 19)
+    created_by_pgv boolean NOT NULL,      -- only databases pgv created are ever dropped by pgv
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (repository_id, branch),
+    UNIQUE (repository_id, server_id, database_oid),
+    FOREIGN KEY (repository_id, base_commit) REFERENCES pgv_meta.commits
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)
@@ -121,6 +138,16 @@ class RepositoryInfo:
     name: str
     store_uri: str
     schema_name: str
+
+
+@dataclass(frozen=True)
+class Worktree:
+    branch: str
+    server_id: str
+    database: str
+    database_oid: int
+    base_commit: str | None
+    created_by_pgv: bool
 
 
 @dataclass(frozen=True)
@@ -168,16 +195,65 @@ class MetadataStore:
             return len(MIGRATIONS)
 
     # -- repositories ------------------------------------------------------------
-    def create_repository(self, name: str, store_uri: str, schema_name: str) -> RepositoryInfo:
+    def create_repository(self, name: str, store_uri: str, schema_name: str,
+                          worktree: Worktree | None = None) -> RepositoryInfo:
+        """Create the repository and (optionally) its first worktree in ONE
+        transaction, so a failure leaves neither behind."""
         info = RepositoryInfo(uuid.uuid4(), name, store_uri, schema_name)
         with self._connect() as c:
             try:
-                c.execute("INSERT INTO pgv_meta.repositories (id, name, store_uri, schema_name) "
-                          "VALUES (%s, %s, %s, %s)", (info.id, name, store_uri, schema_name))
-                c.commit()
+                with c.transaction():
+                    c.execute("INSERT INTO pgv_meta.repositories (id, name, store_uri, schema_name) "
+                              "VALUES (%s, %s, %s, %s)", (info.id, name, store_uri, schema_name))
+                    if worktree is not None:
+                        self._insert_worktree(c, info.id, worktree)
             except psycopg.errors.UniqueViolation:
                 raise RepositoryError(f"a repository named {name!r} already exists") from None
         return info
+
+    # -- worktrees -------------------------------------------------------------------
+    @staticmethod
+    def _insert_worktree(c: psycopg.Connection, repo: UUID, w: Worktree) -> None:
+        c.execute("INSERT INTO pgv_meta.worktrees (repository_id, branch, server_id, database, database_oid, "
+                  "base_commit, created_by_pgv) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                  (repo, w.branch, w.server_id, w.database, w.database_oid, w.base_commit, w.created_by_pgv))
+
+    def add_worktree(self, repo: UUID, w: Worktree) -> None:
+        with self._connect() as c:
+            try:
+                with c.transaction():
+                    self._insert_worktree(c, repo, w)
+            except psycopg.errors.UniqueViolation:
+                raise RepositoryError(f"branch {w.branch!r} already has a working database, or database "
+                                      f"{w.database!r} is already registered") from None
+
+    def worktrees(self, repo: UUID) -> dict[str, Worktree]:
+        with self._connect() as c:
+            rows = c.execute("SELECT branch, server_id, database, database_oid, base_commit, created_by_pgv "
+                             "FROM pgv_meta.worktrees WHERE repository_id = %s ORDER BY branch", (repo,)).fetchall()
+        return {r[0]: Worktree(*r) for r in rows}
+
+    def remove_worktree(self, repo: UUID, branch: str) -> None:
+        with self._connect() as c:
+            c.execute("DELETE FROM pgv_meta.worktrees WHERE repository_id = %s AND branch = %s", (repo, branch))
+            c.commit()
+
+    # -- branches --------------------------------------------------------------------
+    def create_branch(self, repo: UUID, name: str, commit_id: str) -> None:
+        with self._connect() as c:
+            cur = c.execute("INSERT INTO pgv_meta.refs (repository_id, kind, name, commit_id) "
+                            "VALUES (%s, 'branch', %s, %s) ON CONFLICT DO NOTHING", (repo, name, commit_id))
+            c.commit()
+        if cur.rowcount != 1:
+            raise RepositoryError(f"branch {name!r} already exists")
+
+    def delete_branch(self, repo: UUID, name: str, expected: str) -> None:
+        with self._connect() as c:
+            cur = c.execute("DELETE FROM pgv_meta.refs WHERE repository_id = %s AND kind = 'branch' AND name = %s "
+                            "AND commit_id = %s", (repo, name, expected))
+            c.commit()
+        if cur.rowcount != 1:
+            raise BranchMovedError(f"branch {name!r} moved or vanished while it was being deleted; nothing deleted")
 
     def get_repository(self, name: str) -> RepositoryInfo:
         with self._connect() as c:
@@ -203,9 +279,12 @@ class MetadataStore:
             return dict(c.execute("SELECT name, commit_id FROM pgv_meta.refs WHERE repository_id = %s "
                                   "AND kind = 'branch' ORDER BY name", (repo,)).fetchall())
 
-    def publish(self, repo: UUID, commit_id: str, commit: Commit, branch: str, expected: str | None) -> None:
+    def publish(self, repo: UUID, commit_id: str, commit: Commit, branch: str, expected: str | None,
+                worktree: str | None = None) -> None:
         """Record the commit and move `branch` from `expected` to it, in ONE
-        transaction.  If the branch is no longer at `expected`, nothing is kept."""
+        transaction.  If the branch is no longer at `expected`, nothing is kept.
+        With `worktree`, that worktree's base moves to the new commit in the
+        same transaction (and only if it was still at `expected`)."""
         with self._connect() as c, c.transaction():
             c.execute("""INSERT INTO pgv_meta.commits
                          (repository_id, commit_id, manifest_id, message, author, committed_at, pg_major)
@@ -226,6 +305,13 @@ class MetadataStore:
                 raise BranchMovedError(f"branch {branch!r} moved while this commit was being prepared "
                                        f"(expected it at {expected[:12] if expected else 'nothing'}); "
                                        f"nothing was published")
+            if worktree is not None:
+                cur = c.execute("UPDATE pgv_meta.worktrees SET base_commit = %s WHERE repository_id = %s "
+                                "AND branch = %s AND base_commit IS NOT DISTINCT FROM %s",
+                                (commit_id, repo, worktree, expected))
+                if cur.rowcount != 1:
+                    raise BranchMovedError(f"working database of {worktree!r} changed while this commit was being "
+                                           f"prepared; nothing was published")
 
     def commit_ids(self, repo: UUID) -> set[str]:
         with self._connect() as c:
