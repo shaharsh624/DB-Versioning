@@ -37,3 +37,21 @@ class KeyAllocationError(PgvError):
 
 class CyclicDependencyError(PgvError):
     """Tables reference each other in a cycle; load order is ambiguous."""
+
+
+class ObjectNotFoundError(PgvError):
+    """A stored object that a commit refers to is missing from the object store."""
+
+
+class ObjectCorruptError(PgvError):
+    """A stored object's bytes no longer match its name (hash), or it is not
+    the kind of object the caller expected.  It must never be used."""
+
+
+class ChunkFormatError(PgvError):
+    """A data chunk is malformed (bad header, truncated, keys out of order,
+    wrong number of lines).  Raised both when building and when reading one."""
+
+
+class ManifestFormatError(PgvError):
+    """A manifest or commit object is malformed or internally inconsistent."""
