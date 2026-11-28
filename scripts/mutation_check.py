@@ -325,6 +325,17 @@ MUTANTS = [
     ("p3a: interrupted update cannot be finished", "pgv/core/worktrees.py",
      "            if self.repo.status(dsn, branch, base=head).clean:", "            if False:",
      "tests/integration/test_update.py::test_interrupted_update_is_finished_by_running_it_again"),
+    # --- Phase 3 step B: schema merge ---
+    ("p3b: theirs-only schema changes dropped", "pgv/core/schema_merge.py",
+     "    if ours == base:\n        return theirs, False", "    if ours == base:\n        return ours, False",
+     "tests/unit/test_schema_merge.py::test_no_changes_and_one_sided_changes"),
+    ("p3b: conflicting schema changes ignored", "pgv/core/schema_merge.py",
+     "        if clash:\n            conflicts.append(SchemaConflict(what,", "        if False:\n            conflicts.append(SchemaConflict(what,",
+     "tests/unit/test_schema_merge.py::test_conflicting_changes"),
+    ("p3b: columns added by theirs lost", "pgv/core/schema_merge.py",
+     "            [c.name for c in t.columns if c.name in cols and c.name not in {x.name for x in o.columns}]",
+     "            []",
+     "tests/unit/test_schema_merge.py::test_both_add_columns_to_the_same_table"),
 ]
 
 if ARGS.only:
