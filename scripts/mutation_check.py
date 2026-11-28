@@ -145,8 +145,9 @@ MUTANTS = [
      "                                (commit_id, repo, branch))",
      "tests/integration/test_repository.py::test_two_writers_racing_for_the_same_branch"),
     ("first commit overwrites a racing first commit", "pgv/core/metadata.py",
-     "VALUES (%s, 'branch', %s, %s) ON CONFLICT DO NOTHING\"",
-     "VALUES (%s, 'branch', %s, %s) ON CONFLICT (repository_id, kind, name) DO UPDATE SET commit_id = EXCLUDED.commit_id\"",
+     "VALUES (%s, 'branch', %s, %s) ON CONFLICT DO NOTHING\", (repo, branch, commit_id))",
+     "VALUES (%s, 'branch', %s, %s) ON CONFLICT (repository_id, kind, name) DO UPDATE SET commit_id = "
+     "EXCLUDED.commit_id\", (repo, branch, commit_id))",
      "tests/integration/test_repository.py::test_two_writers_racing_for_the_same_branch"),
     # TRUNCATE commits must cascade to commit_parents (foreign key), whose trigger also refuses: remove both
     ("TRUNCATE of history allowed", "pgv/core/metadata.py",

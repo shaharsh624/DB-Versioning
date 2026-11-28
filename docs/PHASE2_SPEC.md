@@ -1,6 +1,8 @@
 # Phase 2 specification (diff, branches, isolated working databases)
 
-STATUS (2026-11-28): **APPROVED by the user** (decisions 19-26). Being built on branch `phase-2`.
+STATUS (2026-11-28): **BUILT** on branch `phase-2` (steps A-D), approved design (decisions 19-26).
+All seven acceptance tests pass (tests/integration/test_phase2_acceptance.py). Awaiting the user's
+review before `phase-2` is merged into `main`.
 Decisions 19-26 below are recorded in docs/decisions.md as "Approved (Phase 2)".
 
 Scope from plan.md section 13, Phase 2: schema diff, data diff by record identity, branch references,
@@ -184,3 +186,11 @@ D. Phase 2 acceptance tests (below), then the full suite and all planted bugs, t
   if a server refuses that, pgv falls back to host and port.
 * The low-level `Repository.commit(..., base=HEAD)` keeps Phase 1 behaviour for single-database use;
   everything that goes through a worktree passes its base.
+
+## Where the code is
+| Part | Code | Tests |
+|---|---|---|
+| Schema diff | pgv/core/schema_diff.py | integration/test_diff.py, test_phase2_acceptance.py (1) |
+| Data diff, temporary store for working databases | pgv/core/diff.py | integration/test_diff.py, test_phase2_acceptance.py (2, 3, 7) |
+| Worktrees, base rule, branches | pgv/core/worktrees.py, metadata.py (v2), repository.py | integration/test_worktrees.py, test_phase2_acceptance.py (4, 5, 6) |
+| CLI | pgv/cli/main.py, config.py, render.py | integration/test_cli.py, test_cli_phase2.py |

@@ -2,7 +2,8 @@
 
 Read first, in this order: docs/context.md, docs/plan.md (the user's original design, authoritative),
 docs/decisions.md (decision log with status), docs/PHASE0_RESULTS.md (experiment results),
-docs/PHASE1_SPEC.md (what to build next).
+docs/PHASE1_SPEC.md (built: commit/restore/verify + CLI), docs/PHASE2_SPEC.md (built: diff, branches,
+working databases). Next: Phase 3, merge (plan.md section 13).
 
 ## Rules (from the user; non-negotiable)
 * Work incrementally, phase by phase. Explain what/why before building; stop for approval at gates.
