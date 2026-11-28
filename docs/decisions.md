@@ -31,3 +31,13 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 24 | Schema diff is a readable report only; no SQL migration generation in Phase 2 | Approved (Phase 2) |
 | 25 | Data diff matches rows by record UUID, reads only chunks that differ, limit 1M changed rows | Approved (Phase 2) |
 | 26 | `commit --branch` removed: a worktree commits only to its own branch | Approved (Phase 2) |
+| 27 | Merge base = best common ancestor from commit objects; criss-cross histories refused | Proposed (Phase 3 spec) |
+| 28 | Phase 0 merge rules (8, 9) applied streamed per key range; FK values compared and carried by record identity | Proposed |
+| 29 | Merge result built and validated in an isolated scratch database; SQL checks turn constraint violations into readable conflicts | Proposed |
+| 30 | Object-level three-way schema merge; rows lacking a new column get its DEFAULT; no ALTER scripts | Proposed |
+| 31 | Conflicts stop the merge with a full report; `--prefer ours/theirs` resolves row conflicts only | Proposed |
+| 32 | After publishing, the working database is updated in place (TRUNCATE+reload, or rebuild if the schema changed); not atomic with publishing | Proposed |
+| 33 | `pgv update` fast-forwards a stale working database to its branch head | Proposed |
+| 34 | Fast-forward when ours is an ancestor of theirs; `--no-ff` forces a merge commit | Proposed |
+| 35 | Merge refuses FKs to non-primary-key columns, and dirty or stale working databases | Proposed |
+| 36 | Phase 0 in-memory merge code retired only after Phase 3 reproduces its scenarios (user asked then) | Proposed |
