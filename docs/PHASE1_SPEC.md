@@ -103,3 +103,19 @@ databases, then merge. Merge code from Phase 0 (pgv/identity, pgv/merge) works o
 it must be adapted to read chunks. Still unsolved: schema changes between commits and schema merge,
 composite/non-integer keys, unique-key clashes as readable conflicts, crash recovery/GC, cross-version
 restore.
+
+## Clarifications made while rebuilding (step A)
+* Empty table: its key-range width is `null` in the manifest until the first commit in which it
+  has rows; the width is chosen then and kept forever. (Choosing it from zero rows would freeze
+  a meaningless width.)
+* `put()` of an object that already exists re-reads and re-hashes the stored copy; a damaged copy
+  is rewritten instead of silently reused by the new commit. Cost: one read of each unchanged
+  chunk per commit (SHA-256 runs at ~1.8 GB/s, E2).
+* Windows cannot fsync a folder, so the last rename before a power cut can be lost there. That
+  loses an object, never publishes a broken one: the commit protocol checks every referenced
+  object exists before publishing, and verify/restore detect a missing one.
+* Git branches: `main`, one branch per phase (`phase-1`), feature branches `phase-1-<feature>`.
+* Known limit of fixed widths (not a change, a caveat): the width is fixed at first commit, so a
+  table that later grows ~1000x makes ~1000x more chunks (manifest grows by one entry per chunk),
+  and keys that later fill a sparse range make chunks bigger. A rare, explicit "re-chunk" (rewrites
+  that table once) can be added in Phase 4 if measurements show it is needed.
