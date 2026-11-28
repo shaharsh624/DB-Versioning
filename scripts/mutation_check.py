@@ -274,6 +274,20 @@ MUTANTS = [
     ("worktree: failed checkout leaves its database", "pgv/core/worktrees.py",
      "            self._drop(name)                          # never leave", "            pass  # never leave",
      "tests/integration/test_worktrees.py::test_failed_checkout_leaves_no_database_and_no_branch"),
+    # --- Phase 2 step C: CLI ---
+    ("cli2: checkout does not remember the branch", "pgv/cli/main.py",
+     "        cfgmod.save(ctx.cfg)\n        made =", "        made =",
+     "tests/integration/test_cli_phase2.py::test_branch_checkout_diff_show_workflow"),
+    ("cli2: working diff ignores the base's identities", "pgv/cli/main.py",
+     "            parent = load_commit(ctx.repo.store, w.base_commit).manifest if w.base_commit else None",
+     "            parent = None",
+     "tests/integration/test_cli_phase2.py::test_branch_checkout_diff_show_workflow"),
+    ("cli2: no reminder about uncommitted work", "pgv/cli/main.py",
+     "        if not no_check and leaving != target", "        if False and leaving != target",
+     "tests/integration/test_cli_phase2.py::test_uncommitted_work_is_kept_and_protected"),
+    ("cli2: Phase 1 folders not upgraded", "pgv/cli/main.py",
+     "        if self.branch == \"main\" and not ws.worktrees():", "        if False:",
+     "tests/integration/test_cli_phase2.py::test_phase1_folder_is_upgraded_on_first_use"),
 ]
 
 if ARGS.only:
