@@ -1,7 +1,7 @@
 # Phase 2 specification (diff, branches, isolated working databases)
 
-STATUS (2026-11-28): **PROPOSED, awaiting the user's approval.** Nothing in this file is built yet.
-Decisions 19-26 below are new and appear in docs/decisions.md as "Proposed".
+STATUS (2026-11-28): **APPROVED by the user** (decisions 19-26). Being built on branch `phase-2`.
+Decisions 19-26 below are recorded in docs/decisions.md as "Approved (Phase 2)".
 
 Scope from plan.md section 13, Phase 2: schema diff, data diff by record identity, branch references,
 isolated working databases, checkout and branch switching, basic identity registry lifecycle.
