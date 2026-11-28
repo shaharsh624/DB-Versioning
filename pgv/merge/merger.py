@@ -32,7 +32,6 @@ from psycopg.conninfo import make_conninfo
 from pgv.core.ancestry import Ancestry
 from pgv.core.diff import DEFAULT_DIFF_ROW_LIMIT, Side, commit_side
 from pgv.core.manifest import Commit, decode_commit, encode_commit, encode_manifest
-from pgv.core.repository import safe_error
 from pgv.core.schema_merge import merge_schemas
 from pgv.core.snapshotter import snapshot
 from pgv.core.worktrees import Workspace
@@ -66,18 +65,13 @@ class MergeResult:
 def merge_into(ws: Workspace, branch: str, source: str, *, author: str, message: str | None = None,
                prefer: str | None = None, no_ff: bool = False, dry_run: bool = False,
                limit: int = DEFAULT_DIFF_ROW_LIMIT) -> MergeResult:
-    repo = ws.repo
-    op = repo.meta.start_operation(repo.id, "merge", f"branch={branch}")
-    try:
-        result = _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit)
-    except BaseException as exc:
-        repo._finish(op, "failed", error=safe_error(exc))
-        raise
-    repo._finish(op, "done", f"branch={branch} kind={result.kind} commit={result.commit}")
+    with ws.repo.operation("merge", f"branch={branch}", gc_shared=True) as op:
+        result = _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, op.id)
+        op.detail = f"branch={branch} kind={result.kind} commit={result.commit}"
     return result
 
 
-def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit) -> MergeResult:
+def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, op_id) -> MergeResult:
     repo = ws.repo
     w, dsn = ws.bound_dsn(branch)
     head = repo.head(branch)
@@ -112,6 +106,8 @@ def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit) -
         raise MergeConflictsError(plan.conflicts)
 
     scratch = f"{repo.info.name[:30]}_merge_{uuid.uuid4().hex[:10]}".lower()
+    # recorded BEFORE it exists, so `doctor` can find and drop it if this process dies
+    repo.meta.set_operation_detail(op_id, f"branch={branch} scratch={scratch}")
     ws._create_database(scratch)
     scratch_dsn = make_conninfo(ws.server_dsn, dbname=scratch)
     try:

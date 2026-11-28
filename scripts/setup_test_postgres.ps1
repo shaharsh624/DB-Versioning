@@ -56,7 +56,20 @@ if ($Docker) {
         Start-Sleep -Seconds 1
     }
     if ($LASTEXITCODE -ne 0) { throw "Container did not become ready in 30 s (see: docker logs pgv-test)" }
+    # The image makes its first user (pgv) a SUPERUSER. Tests must prove pgv works without that
+    # (decision 41), so they use an ordinary login; pgv stays available only for setup steps that
+    # genuinely need a superuser (PGV_TEST_SUPERUSER_DSN).
+    $create = "SELECT 'CREATE ROLE pgv_app LOGIN CREATEDB PASSWORD ''pgv_app''' " +
+              "WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgv_app')\gexec"
+    $create | docker exec -i pgv-test psql -U pgv -d postgres -v ON_ERROR_STOP=1 -q
+    if ($LASTEXITCODE -ne 0) { throw "Creating the pgv_app role failed (psql exit code $LASTEXITCODE)." }
+    $user = "pgv_app"; $password = "pgv_app"
+    $super = "postgresql://pgv:pgv@127.0.0.1:$Port/postgres"
+    [Environment]::SetEnvironmentVariable("PGV_TEST_SUPERUSER_DSN", $super, "User")
+    $env:PGV_TEST_SUPERUSER_DSN = $super
+    Write-Host "PGV_TEST_SUPERUSER_DSN=$($super -replace ':[^:@/]+@', ':***@') saved (setup steps only)."
 } else {
+    $user = "pgv"; $password = "pgv"
     if ($Port -eq 0) { $Port = 5432 }
     $psql = Join-Path $PgBin "psql.exe"
     if (-not (Test-Path $psql)) { throw "psql.exe not found in $PgBin; pass -PgBin <folder>." }
@@ -74,7 +87,7 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgv')
 # 127.0.0.1, not "localhost": on Windows "localhost" tries IPv6 (::1) first, and
 # Docker Desktop's relay accepts that connection and then never answers, so
 # every connection hangs (measured: 0.04 s via 127.0.0.1, 5 s+ via localhost).
-$dsn = "postgresql://pgv:pgv@127.0.0.1:$Port/postgres"
+$dsn = "postgresql://${user}:${password}@127.0.0.1:$Port/postgres"
 [Environment]::SetEnvironmentVariable("PGV_TEST_DSN", $dsn, "User")
 $env:PGV_TEST_DSN = $dsn
 Write-Host "PGV_TEST_DSN=$($dsn -replace ':[^:@/]+@', ':***@') saved to your user environment."

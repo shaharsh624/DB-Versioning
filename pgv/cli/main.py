@@ -22,6 +22,7 @@ written to .pgv/config.toml only when they contain no password.
 from __future__ import annotations
 
 import getpass
+from datetime import timedelta
 from collections.abc import Callable
 from pathlib import Path
 from typing import Optional, TypeVar
@@ -35,6 +36,8 @@ from pgv.core.diff import DEFAULT_DIFF_ROW_LIMIT, commit_side, diff, working_sid
 from pgv.core.metadata import MetadataStore
 from pgv.core.repository import Repository
 from pgv.core.restorer import load_commit
+from pgv.core.doctor import doctor as run_doctor
+from pgv.core.gc import collect_garbage
 from pgv.core.worktrees import Workspace
 from pgv.merge.merger import MergeConflictsError, merge_into
 from pgv.errors import (
@@ -111,6 +114,11 @@ class Ctx:
 
 
 
+def _progress(table: str, rows: int) -> None:
+    """One line per table, overwritten in place, on stderr (keeps stdout clean for scripts)."""
+    typer.echo(f"\r  reading {table}: {rows:,} rows", err=True, nl=False)
+
+
 def _short(h: str | None) -> str:
     return h[:12] if h else "none"
 
@@ -149,11 +157,15 @@ def init(name: str = typer.Option(..., "--name", help="Repository name."),
 def commit(message: str = typer.Option(..., "--message", "-m", help="Commit message."),
            author: Optional[str] = typer.Option(None, "--author", help="Default: your login name."),
            allow_empty: bool = typer.Option(False, "--allow-empty", help="Commit even if nothing changed."),
+           timeout: Optional[str] = typer.Option(None, "--timeout",
+                                                 help="Cancel the capture after this long, e.g. 30min."),
+           quiet: bool = typer.Option(False, "--quiet", "-q", help="No progress output."),
            server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
     """Commit this folder's working database to its branch."""
     def run() -> None:
         ctx = Ctx(meta, server)
-        r = ctx.workspace().commit(ctx.branch, message, author or getpass.getuser(), allow_empty=allow_empty)
+        r = ctx.workspace().commit(ctx.branch, message, author or getpass.getuser(), allow_empty=allow_empty,
+                                   timeout=timeout, progress=None if quiet else _progress)
         typer.echo(f"committed {_short(r.commit)} on {ctx.branch} (parent {_short(r.parent)})")
         for t, s in r.tables.items():
             typer.echo(f"  {t}: {s.rows} rows (+{s.inserted} ~{s.updated} -{s.deleted}), "
@@ -423,6 +435,55 @@ def update(server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> 
     def run() -> None:
         ctx = Ctx(meta, server)
         typer.echo(ctx.workspace().update(ctx.branch))
+    _guard(run)
+
+
+@app.command()
+def gc(apply: bool = typer.Option(False, "--apply", help="Really delete (default: only report)."),
+       grace_hours: float = typer.Option(24.0, "--grace-hours", help="Keep unreachable objects used this recently."),
+       meta: Optional[str] = MetaOpt) -> None:
+    """Find (and with --apply delete) stored objects that no branch or working database can reach."""
+    def run() -> None:
+        r = collect_garbage(Ctx(meta).repo, apply=apply, grace=timedelta(hours=grace_hours))
+        mb = lambda n: f"{n / 1048576:.1f} MB"  # noqa: E731
+        typer.echo(f"reachable: {r.reachable_commits} commits, {r.reachable_objects} objects")
+        typer.echo(f"unreachable: {r.unreachable_objects} objects ({mb(r.unreachable_bytes)}), "
+                   f"{r.kept_recent} kept because used in the last {grace_hours:g} h")
+        if r.unreachable_commits:
+            typer.echo(f"unreachable commits: {', '.join(c[:12] for c in r.unreachable_commits[:10])}"
+                       + (" ..." if len(r.unreachable_commits) > 10 else ""))
+        if r.missing_objects:
+            typer.echo(f"warning: {len(r.missing_objects)} reachable object(s) are missing; run `pgv doctor`")
+        if apply:
+            typer.echo(f"deleted {r.deleted_objects} objects ({mb(r.deleted_bytes)}); this cannot be undone")
+        else:
+            typer.echo("nothing deleted (report only); run `pgv gc --apply` to delete")
+    _guard(run)
+
+
+@app.command()
+def doctor(repair: bool = typer.Option(False, "--repair", help="Fix the safe findings."),
+           quick: bool = typer.Option(False, "--quick", help="Skip verifying every reachable object."),
+           server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Find what crashes leave behind (and with --repair fix the safe parts)."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        try:
+            ws: Workspace | None = ctx.workspace()
+        except cfgmod.ConfigError:
+            ws = None
+            typer.echo("note: no server connection, so working databases and scratch databases were not checked")
+        report = run_doctor(ctx.repo, ws, repair=repair, check_objects=not quick)
+        if not report.findings:
+            typer.echo("no problems found")
+            return
+        for f in report.findings:
+            typer.echo(f"  {f}")
+        if report.unresolved:
+            hint = "" if repair else " (`pgv doctor --repair` fixes the safe ones)"
+            typer.echo(f"{len(report.unresolved)} problem(s) left{hint}")
+            raise typer.Exit(EXIT_DAMAGED if report.damaged else EXIT_REFUSED)
+        typer.echo("all problems repaired")
     _guard(run)
 
 

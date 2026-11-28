@@ -64,6 +64,7 @@ class LocalObjectStore:
             # E2 measured at ~1.8 GB/s for SHA-256.
             try:
                 self.get(h, kind)
+                self.touch(h)                         # reused: restart its garbage-collection grace period
                 return PutResult(h, False, 0)
             except ObjectCorruptError:
                 pass   # fall through and rewrite the good content over it
@@ -89,6 +90,32 @@ class LocalObjectStore:
         if actual_kind != kind.value:
             raise ObjectCorruptError(f"object {hash} is a {actual_kind!r} object, expected {kind.value!r}")
         return obj[sep + 1:]
+
+    def touch(self, hash: str) -> None:
+        """Mark an existing object as just used (garbage collection keeps recently
+        used objects for a grace period, decision 38)."""
+        try:
+            os.utime(self.path_for(hash))
+        except FileNotFoundError:
+            pass
+
+    def iter_objects(self):
+        """(hash, size in bytes, modification time) of every stored object."""
+        for folder in self.objects.iterdir():
+            if not folder.is_dir() or len(folder.name) != 2:
+                continue
+            for f in folder.iterdir():
+                if f.name.startswith(_TMP_PREFIX) or not f.is_file():
+                    continue
+                st = f.stat()
+                yield folder.name + f.name, st.st_size, st.st_mtime
+
+    def delete(self, hash: str) -> None:
+        """Permanently remove an object (only garbage collection calls this)."""
+        try:
+            self.path_for(hash).unlink()
+        except FileNotFoundError:
+            pass
 
     def temp_files(self) -> list[Path]:
         """Leftover temporary files (used by tests and a future cleanup command)."""
