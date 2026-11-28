@@ -1,0 +1,250 @@
+"""The metadata database (schema pgv_meta): repositories, commit index,
+branch pointers and an operations journal.
+
+What lives where:
+  * The COMMIT OBJECTS in the object store are the source of truth for
+    history (each names its parents).  The `commits` / `commit_parents` tables
+    are an index of them, so `log` and ancestry queries do not have to open
+    every object.  A commit can be restored with no metadata database at all.
+  * Branch pointers live ONLY here.  Moving one is the moment a commit becomes
+    visible ("published").
+
+Safety mechanisms used (all plain PostgreSQL):
+  * Migrations run inside one transaction holding an ADVISORY LOCK, a named
+    lock that PostgreSQL holds for us until the transaction ends, so two pgv
+    processes starting at once cannot both try to create the tables.
+  * `commits` and `commit_parents` are append-only: triggers refuse UPDATE,
+    DELETE and TRUNCATE, so history cannot be rewritten by accident.
+  * A branch moves by COMPARE-AND-SWAP: "UPDATE refs SET commit = new WHERE
+    commit = the one I started from".  If another writer moved it first, the
+    UPDATE matches no row, the whole transaction (including the new commit
+    row) is rolled back, and BranchMovedError is raised.  Nothing is published.
+  * The operations journal records every attempt as running/done/failed.  It
+    stores only ids, counts and error CLASS names: never row data, never
+    connection strings.
+
+The metadata database should be separate from the databases being versioned
+(plan 4.6), so its lifecycle and backups are independent of theirs.
+"""
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
+
+import psycopg
+
+from pgv.core.manifest import Commit
+from pgv.errors import BranchMovedError, RepositoryError
+
+MIGRATION_LOCK = 0x7067_7601          # arbitrary constant: "pgv" + 1
+
+_V1 = r"""
+CREATE SCHEMA IF NOT EXISTS pgv_meta;
+
+CREATE TABLE pgv_meta.repositories (
+    id          uuid PRIMARY KEY,
+    name        text NOT NULL UNIQUE CHECK (name <> ''),
+    store_uri   text NOT NULL,
+    schema_name text NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE pgv_meta.commits (
+    repository_id uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    commit_id     text NOT NULL CHECK (commit_id ~ '^[0-9a-f]{64}$'),
+    manifest_id   text NOT NULL CHECK (manifest_id ~ '^[0-9a-f]{64}$'),
+    message       text NOT NULL,
+    author        text NOT NULL,
+    committed_at  timestamptz NOT NULL,
+    pg_major      int NOT NULL,
+    recorded_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (repository_id, commit_id)
+);
+
+CREATE TABLE pgv_meta.commit_parents (
+    repository_id uuid NOT NULL,
+    commit_id     text NOT NULL,
+    position      smallint NOT NULL CHECK (position IN (0, 1)),
+    parent_id     text NOT NULL,
+    PRIMARY KEY (repository_id, commit_id, position),
+    UNIQUE (repository_id, commit_id, parent_id),
+    FOREIGN KEY (repository_id, commit_id) REFERENCES pgv_meta.commits,
+    FOREIGN KEY (repository_id, parent_id) REFERENCES pgv_meta.commits
+);
+
+CREATE TABLE pgv_meta.refs (
+    repository_id uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    kind          text NOT NULL CHECK (kind IN ('branch', 'tag')),
+    name          text NOT NULL CHECK (name <> ''),
+    commit_id     text NOT NULL,
+    version       bigint NOT NULL DEFAULT 1,
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (repository_id, kind, name),
+    FOREIGN KEY (repository_id, commit_id) REFERENCES pgv_meta.commits
+);
+
+CREATE TABLE pgv_meta.operations (
+    id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    repository_id uuid REFERENCES pgv_meta.repositories (id),
+    kind          text NOT NULL,
+    status        text NOT NULL CHECK (status IN ('running', 'done', 'failed')),
+    started_at    timestamptz NOT NULL DEFAULT now(),
+    finished_at   timestamptz,
+    detail        text,
+    error         text
+);
+
+CREATE FUNCTION pgv_meta.refuse_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'pgv_meta.% is append-only (% refused)', TG_TABLE_NAME, TG_OP
+        USING ERRCODE = 'restrict_violation';
+END $$;
+
+CREATE TRIGGER commits_append_only BEFORE UPDATE OR DELETE ON pgv_meta.commits
+    FOR EACH ROW EXECUTE FUNCTION pgv_meta.refuse_change();
+CREATE TRIGGER commits_no_truncate BEFORE TRUNCATE ON pgv_meta.commits
+    FOR EACH STATEMENT EXECUTE FUNCTION pgv_meta.refuse_change();
+CREATE TRIGGER commit_parents_append_only BEFORE UPDATE OR DELETE ON pgv_meta.commit_parents
+    FOR EACH ROW EXECUTE FUNCTION pgv_meta.refuse_change();
+CREATE TRIGGER commit_parents_no_truncate BEFORE TRUNCATE ON pgv_meta.commit_parents
+    FOR EACH STATEMENT EXECUTE FUNCTION pgv_meta.refuse_change();
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1,)       # MIGRATIONS[i] brings the database to version i + 1
+
+
+@dataclass(frozen=True)
+class RepositoryInfo:
+    id: UUID
+    name: str
+    store_uri: str
+    schema_name: str
+
+
+@dataclass(frozen=True)
+class Operation:
+    id: int
+    kind: str
+    status: str
+    detail: str | None
+    error: str | None
+    started_at: datetime
+    finished_at: datetime | None
+
+
+class MetadataStore:
+    def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
+
+    def _connect(self, autocommit: bool = False) -> psycopg.Connection:
+        conn = psycopg.connect(self._dsn, autocommit=autocommit)
+        conn.execute("SET TimeZone = 'UTC'")
+        return conn
+
+    # -- schema migrations -------------------------------------------------------
+    def schema_version(self) -> int:
+        with self._connect() as c:
+            if c.execute("SELECT to_regclass('pgv_meta.schema_version')").fetchone()[0] is None:
+                return 0
+            return c.execute("SELECT coalesce(max(version), 0) FROM pgv_meta.schema_version").fetchone()[0]
+
+    def migrate(self) -> int:
+        """Bring pgv_meta to the newest version.  Safe to call any number of
+        times, from any number of processes at once."""
+        with self._connect() as c, c.transaction():
+            c.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK,))
+            c.execute("CREATE SCHEMA IF NOT EXISTS pgv_meta")
+            c.execute("CREATE TABLE IF NOT EXISTS pgv_meta.schema_version "
+                      "(version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
+            current = c.execute("SELECT coalesce(max(version), 0) FROM pgv_meta.schema_version").fetchone()[0]
+            if current > len(MIGRATIONS):
+                raise RepositoryError(f"metadata database is at version {current}, newer than this pgv "
+                                      f"(knows {len(MIGRATIONS)}); upgrade pgv")
+            for version in range(current + 1, len(MIGRATIONS) + 1):
+                c.execute(MIGRATIONS[version - 1])
+                c.execute("INSERT INTO pgv_meta.schema_version (version) VALUES (%s)", (version,))
+            return len(MIGRATIONS)
+
+    # -- repositories ------------------------------------------------------------
+    def create_repository(self, name: str, store_uri: str, schema_name: str) -> RepositoryInfo:
+        info = RepositoryInfo(uuid.uuid4(), name, store_uri, schema_name)
+        with self._connect() as c:
+            try:
+                c.execute("INSERT INTO pgv_meta.repositories (id, name, store_uri, schema_name) "
+                          "VALUES (%s, %s, %s, %s)", (info.id, name, store_uri, schema_name))
+                c.commit()
+            except psycopg.errors.UniqueViolation:
+                raise RepositoryError(f"a repository named {name!r} already exists") from None
+        return info
+
+    def get_repository(self, name: str) -> RepositoryInfo:
+        with self._connect() as c:
+            row = c.execute("SELECT id, name, store_uri, schema_name FROM pgv_meta.repositories WHERE name = %s",
+                            (name,)).fetchone()
+        if row is None:
+            raise RepositoryError(f"no repository named {name!r}")
+        return RepositoryInfo(*row)
+
+    def repository_names(self) -> list[str]:
+        with self._connect() as c:
+            return [r[0] for r in c.execute("SELECT name FROM pgv_meta.repositories ORDER BY name")]
+
+    # -- refs and commits --------------------------------------------------------
+    def branch_head(self, repo: UUID, branch: str) -> str | None:
+        with self._connect() as c:
+            row = c.execute("SELECT commit_id FROM pgv_meta.refs WHERE repository_id = %s AND kind = 'branch' "
+                            "AND name = %s", (repo, branch)).fetchone()
+        return row[0] if row else None
+
+    def branches(self, repo: UUID) -> dict[str, str]:
+        with self._connect() as c:
+            return dict(c.execute("SELECT name, commit_id FROM pgv_meta.refs WHERE repository_id = %s "
+                                  "AND kind = 'branch' ORDER BY name", (repo,)).fetchall())
+
+    def publish(self, repo: UUID, commit_id: str, commit: Commit, branch: str, expected: str | None) -> None:
+        """Record the commit and move `branch` from `expected` to it, in ONE
+        transaction.  If the branch is no longer at `expected`, nothing is kept."""
+        with self._connect() as c, c.transaction():
+            c.execute("""INSERT INTO pgv_meta.commits
+                         (repository_id, commit_id, manifest_id, message, author, committed_at, pg_major)
+                         VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                      (repo, commit_id, commit.manifest, commit.message, commit.author, commit.time,
+                       commit.pg_major))
+            for position, parent in enumerate(commit.parents):
+                c.execute("INSERT INTO pgv_meta.commit_parents (repository_id, commit_id, position, parent_id) "
+                          "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING", (repo, commit_id, position, parent))
+            if expected is None:
+                cur = c.execute("INSERT INTO pgv_meta.refs (repository_id, kind, name, commit_id) "
+                                "VALUES (%s, 'branch', %s, %s) ON CONFLICT DO NOTHING", (repo, branch, commit_id))
+            else:
+                cur = c.execute("UPDATE pgv_meta.refs SET commit_id = %s, version = version + 1, updated_at = now() "
+                                "WHERE repository_id = %s AND kind = 'branch' AND name = %s AND commit_id = %s",
+                                (commit_id, repo, branch, expected))
+            if cur.rowcount != 1:
+                raise BranchMovedError(f"branch {branch!r} moved while this commit was being prepared "
+                                       f"(expected it at {expected[:12] if expected else 'nothing'}); "
+                                       f"nothing was published")
+
+    def commit_ids(self, repo: UUID) -> set[str]:
+        with self._connect() as c:
+            return {r[0] for r in c.execute("SELECT commit_id FROM pgv_meta.commits WHERE repository_id = %s",
+                                            (repo,))}
+
+    # -- operations journal --------------------------------------------------------
+    def start_operation(self, repo: UUID | None, kind: str, detail: str) -> int:
+        with self._connect(autocommit=True) as c:      # visible immediately, survives a later failure
+            return c.execute("INSERT INTO pgv_meta.operations (repository_id, kind, status, detail) "
+                             "VALUES (%s, %s, 'running', %s) RETURNING id", (repo, kind, detail)).fetchone()[0]
+
+    def finish_operation(self, op_id: int, status: str, detail: str | None = None, error: str | None = None) -> None:
+        with self._connect(autocommit=True) as c:
+            c.execute("UPDATE pgv_meta.operations SET status = %s, finished_at = now(), "
+                      "detail = coalesce(%s, detail), error = %s WHERE id = %s", (status, detail, error, op_id))
+
+    def operations(self, repo: UUID) -> list[Operation]:
+        with self._connect() as c:
+            rows = c.execute("SELECT id, kind, status, detail, error, started_at, finished_at "
+                             "FROM pgv_meta.operations WHERE repository_id = %s ORDER BY id", (repo,)).fetchall()
+        return [Operation(*r) for r in rows]

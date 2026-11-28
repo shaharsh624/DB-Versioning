@@ -119,3 +119,20 @@ restore.
   table that later grows ~1000x makes ~1000x more chunks (manifest grows by one entry per chunk),
   and keys that later fill a sparse range make chunks bigger. A rare, explicit "re-chunk" (rewrites
   that table once) can be added in Phase 4 if measurements show it is needed.
+
+## Clarifications made while rebuilding (step C)
+* Chunk size limit: one key range may hold at most 64 MB (configurable, `max_chunk_bytes`);
+  beyond that the commit fails with ChunkTooLargeError instead of letting memory grow.
+* First commit of a table runs one extra scan (`count`, `min`, `max`, approximate text size) to
+  choose its key-range width. Later commits reuse the width and do not need it.
+* Schema changes between commits are ALLOWED for commit/restore: every commit stores its complete
+  schema, and identity follows the primary-key value (a table keeps its record UUIDs if its key
+  column keeps its name; a renamed table or key column starts with new identities). Diffing and
+  merging schema changes remain unsolved (Phase 2/3).
+* Operations journal stores only ids, counts and the error CLASS (plus SQLSTATE), never error
+  messages: PostgreSQL messages can quote row values ("Key (email)=(...) already exists").
+* Restore verifies after loading by re-reading every table, re-capturing the schema and comparing
+  sequence states, all inside the same transaction; any mismatch rolls everything back. A commit
+  from another PostgreSQL major version is attempted with a warning: this verification is the guard.
+* `TRUNCATE pgv_meta.commits` is blocked twice: by its own trigger and because the foreign key
+  forces it to cascade into commit_parents, whose trigger also refuses.
