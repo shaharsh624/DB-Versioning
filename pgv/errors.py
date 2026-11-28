@@ -39,6 +39,16 @@ class CyclicDependencyError(PgvError):
     """Tables reference each other in a cycle; load order is ambiguous."""
 
 
+class UnsupportedSchemaError(PgvError):
+    """The database uses objects or settings pgv cannot version yet.  Lists
+    EVERY problem found, not just the first, so the user can fix them in one go."""
+
+    def __init__(self, schema: str, problems: list[str]) -> None:
+        self.problems = list(problems)
+        super().__init__(f"schema {schema!r} cannot be versioned yet ({len(problems)} problem(s)):\n  - "
+                         + "\n  - ".join(problems))
+
+
 class ObjectNotFoundError(PgvError):
     """A stored object that a commit refers to is missing from the object store."""
 

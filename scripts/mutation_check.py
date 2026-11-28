@@ -40,7 +40,7 @@ MUTANTS = [
     ("gaps ignored in width", "pgv/core/chunks.py",
      "return max(1, rows_per_chunk * span // rows)", "return max(1, rows_per_chunk)",
      "tests/unit/test_chunks.py::test_width_widens_for_sparse_keys"),
-    ("non-canonical bytes accepted", "pgv/core/manifest.py",
+    ("non-canonical bytes accepted", "pgv/core/canonical.py",
      "if canonical_json(value) != blob:", "if False:",
      "tests/unit/test_manifest.py::test_non_canonical_or_invalid_json_is_refused"),
     ("commit time not normalised to UTC", "pgv/core/manifest.py",
@@ -49,6 +49,52 @@ MUTANTS = [
     ("chunk rows not summed", "pgv/core/manifest.py",
      "if sum(c.rows for c in self.chunks) != self.rows:", "if False:",
      "tests/unit/test_manifest.py::test_table_entry_validation"),
+    # --- step B: schema capture and DDL ---
+    ("search_path not pinned", "pgv/postgres/schema.py",
+     "    pin_search_path(conn, schema)\n    problems", "    problems",
+     "tests/integration/test_schema_capture.py::test_capture_does_not_depend_on_session_search_path"),
+    ("quoted schema names compared unquoted", "pgv/postgres/schema.py",
+     "NOT IN ('pg_catalog', quote_ident(%(schema)s))", "NOT IN ('pg_catalog', %(schema)s)",
+     "tests/integration/test_schema_capture.py::test_non_public_schema_round_trip"),
+    ("enum labels in alphabetical order", "pgv/postgres/schema.py",
+     "ORDER BY e.enumsortorder", "ORDER BY e.enumlabel",
+     "tests/integration/test_schema_capture.py::test_capture_contents"),
+    # a dropped column has type 0, so the inner JOIN on pg_type also hides it: remove both guards
+    ("dropped columns captured", "pgv/postgres/schema.py",
+     ["AND NOT a.attisdropped ORDER BY a.attnum", "        JOIN pg_type t ON t.oid = a.atttypid\n        LEFT JOIN pg_type et"],
+     ["ORDER BY a.attnum", "        LEFT JOIN pg_type t ON t.oid = a.atttypid\n        LEFT JOIN pg_type et"],
+     "tests/integration/test_schema_capture.py::test_capture_contents"),
+    ("constraint indexes created twice", "pgv/postgres/schema.py",
+     "        if owned_by_constraint:\n            continue", "        pass",
+     "tests/integration/test_schema_capture.py::test_capture_contents"),
+    ("generated columns accepted", "pgv/postgres/schema.py",
+     "        if generated:", "        if False:",
+     "tests/integration/test_schema_capture.py::test_unsupported_objects_are_refused"),
+    ("NOT VALID constraints accepted", "pgv/postgres/schema.py",
+     "        if not validated:", "        if False:",
+     "tests/integration/test_schema_capture.py::test_unsupported_objects_are_refused"),
+    ("only the first problem reported", "pgv/postgres/schema.py",
+     "    _check_other_objects(conn, ns, problems, warnings)\n",
+     "    if problems: raise UnsupportedSchemaError(schema, problems)\n"
+     "    _check_other_objects(conn, ns, problems, warnings)\n",
+     "tests/integration/test_schema_capture.py::test_every_problem_is_reported_at_once"),
+    ("CHECK constraints not restored", "pgv/postgres/ddl.py",
+     '            if c.kind == "c":', "            if False:",
+     "tests/integration/test_schema_capture.py::test_round_trip_through_ddl_is_exact"),
+    ("identity options dropped", "pgv/postgres/ddl.py",
+     ') + _sequence_options(seq, with_type=False) + sql.SQL(")")', ') + sql.SQL(")")',
+     "tests/integration/test_schema_capture.py::test_round_trip_through_ddl_is_exact"),
+    ("sequence ownership not restored", "pgv/postgres/ddl.py",
+     "        if seq.owned_by and not seq.identity:", "        if False:",
+     "tests/integration/test_schema_capture.py::test_round_trip_through_ddl_is_exact"),
+    ("foreign keys added before keys", "pgv/postgres/ddl.py",
+     ["    for t in tables:                                  # 1. primary keys, unique, exclusion",
+      '            if c.kind == "f":\n                out.append(add(t.name, c.name, c.definition))\n    return out'],
+     ["    for t in tables:\n"
+      "        out.extend(add(t.name, c.name, c.definition) for c in t.constraints if c.kind == 'f')\n"
+      "    for t in tables:",
+      "            pass\n    return out"],
+     "tests/integration/test_schema_capture.py::test_round_trip_through_ddl_is_exact"),
 ]
 
 failed = 0
@@ -56,11 +102,15 @@ for name, rel, old, new, test in MUTANTS:
     path = ROOT / rel
     original = path.read_bytes()
     text = original.decode("utf-8")
-    if text.count(old) != 1:
-        print(f"SETUP ERROR  {name}: pattern found {text.count(old)} times")
+    olds, news = ([old], [new]) if isinstance(old, str) else (old, new)   # a mutant may need several edits
+    bad = [o for o in olds if text.count(o) != 1]
+    if bad:
+        print(f"SETUP ERROR  {name}: pattern found {text.count(bad[0])} times")
         failed += 1
         continue
-    path.write_bytes(text.replace(old, new).encode("utf-8"))
+    for o, n in zip(olds, news):
+        text = text.replace(o, n)
+    path.write_bytes(text.encode("utf-8"))
     try:
         r = subprocess.run([PY, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", test],
                            cwd=ROOT, capture_output=True, text=True)
