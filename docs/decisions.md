@@ -46,5 +46,5 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 39 | `pgv doctor` reports crash leftovers; `--repair` only marks abandoned operations, deletes old temp files and drops recorded scratch databases | Approved (Phase 4) |
 | 40 | Long captures: progress output, optional `--timeout`, warning after 10 minutes, Ctrl-C safe | Approved (Phase 4) |
 | 41 | Tests run as a non-superuser role (LOGIN, CREATEDB); an admin connection only for setup that needs it | Approved (Phase 4) |
-| 42 | Benchmarks at 1M and 10M rows for every command; optimisations proposed one by one from the numbers | Approved (Phase 4) |
-| 43 | `pgv rechunk TABLE` (explicit one-table rewrite with a new width) only if 4b shows the need | Approved (Phase 4) |
+| 42 | Benchmarks at 1M and 10M rows for every command; optimisations proposed one by one from the numbers | Done for 1M (10M stopped after the first commit); optimisations A-E in docs/PHASE4B_RESULTS.md deferred by the user (2026-11-28) |
+| 43 | `pgv rechunk TABLE` (explicit one-table rewrite with a new width) only if 4b shows the need | Not needed yet: 4b found no table outgrowing its width; deferred |
