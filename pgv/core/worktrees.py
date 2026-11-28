@@ -34,7 +34,7 @@ from pgv.core.repository import CommitResult, Repository
 from pgv.core.reset import ResetResult, reset_database
 from pgv.core.status import StatusReport
 from pgv.errors import RepositoryError, UnsupportedSchemaError
-from pgv.postgres.connection import connect, database_identity
+from pgv.postgres.connection import connect, database_identity, drop_database
 
 _BAD_BRANCH = re.compile(r"[\s\x00-\x1f\x7f]")
 MAX_BRANCH = 200
@@ -225,8 +225,7 @@ class Workspace:
         raise RepositoryError(f"no free database name like {wanted!r}")
 
     def _drop(self, name: str) -> None:
-        with psycopg.connect(self.server_dsn, autocommit=True) as admin:
-            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+        drop_database(self.server_dsn, name)
 
     def remove(self, branch: str, *, force: bool = False, current: str | None = None) -> str:
         """Remove `branch`'s worktree.  Returns what was done."""

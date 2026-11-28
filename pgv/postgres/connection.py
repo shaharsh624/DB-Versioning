@@ -82,6 +82,34 @@ def database_identity(conn: psycopg.Connection) -> tuple[str, str, int]:
     return server, name, int(oid)
 
 
+def drop_database(server_dsn: str, name: str, attempts: int = 20) -> None:
+    """DROP DATABASE IF EXISTS, also for an ORDINARY (non-superuser) owner.
+
+    `WITH (FORCE)` ends other sessions in the database first, but an ordinary
+    role may not end sessions of other roles, and PostgreSQL's own autovacuum
+    worker (which often starts on a freshly loaded database) counts as one:
+    the forced drop then fails with "permission denied to terminate process".
+    A plain DROP DATABASE asks autovacuum to stop by itself, which IS allowed,
+    and fails with "is being accessed" while it finishes: so retry briefly."""
+    import time
+    from psycopg import errors, sql
+    stmt = sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name))
+    for attempt in range(attempts):
+        with psycopg.connect(server_dsn, autocommit=True) as admin:
+            try:
+                admin.execute(stmt + sql.SQL(" WITH (FORCE)"))
+                return
+            except errors.InsufficientPrivilege:
+                pass
+            try:
+                admin.execute(stmt)
+                return
+            except errors.ObjectInUse:
+                if attempt == attempts - 1:
+                    raise
+        time.sleep(0.25)
+
+
 def server_major(conn: psycopg.Connection) -> int:
     """PostgreSQL major version of the server, e.g. 16 for 16.14."""
     return conn.info.server_version // 10000

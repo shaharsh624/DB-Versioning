@@ -10,7 +10,7 @@ working databases), docs/PHASE3_SPEC.md (built: three-way merge). Next: Phase 4 
 * Never silently change a decision in context.md/decisions.md: explain and propose first.
 * Real PostgreSQL integration tests, no mocks standing in for core behaviour. Tests need PGV_TEST_DSN
   (a server where the user can CREATE DATABASE); see tests/conftest.py. On this Windows machine:
-  `scripts/setup_test_postgres.ps1 -Docker` (container pgv-test, port 55432; use 127.0.0.1, not
+  `scripts/setup_test_postgres.ps1 -Docker` (container pgv-test, port 55432; tests log in as the ORDINARY role pgv_app, PGV_TEST_SUPERUSER_DSN only for setup; use 127.0.0.1, not
   localhost, which hangs with Docker Desktop), then `.venv\Scripts\python.exe -m pytest`.
 * Never guess identity: report ambiguity. Never publish an incomplete commit/merge. Never blind-replace
   integers: remap foreign keys via record identity. Never assume equal integer PKs on two branches are the same row.

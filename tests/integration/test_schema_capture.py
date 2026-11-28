@@ -304,3 +304,41 @@ def test_capture_does_not_depend_on_session_search_path(rich_db, session_path):
         got = encode_schema(capture_schema(c).schema)
         c.rollback()
     assert got == expected
+
+
+# -- refusals that need a superuser to SET UP (pgv itself runs as an ordinary user) ---------------
+
+def test_a_table_in_another_tablespace_is_refused(create_database, superuser_dsn):
+    import uuid as _uuid
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    dsn = create_database()
+    ts = f"pgv_ts_{_uuid.uuid4().hex[:8]}"
+    with psycopg.connect(superuser_dsn, autocommit=True) as su:
+        # the directory must exist on the SERVER; COPY ... TO PROGRAM runs there (Linux container)
+        su.execute(f"COPY (SELECT 1) TO PROGRAM 'mkdir -p /tmp/{ts}'")
+        su.execute(f"CREATE TABLESPACE {ts} LOCATION '/tmp/{ts}'")
+    in_db = make_conninfo(superuser_dsn, dbname=conninfo_to_dict(dsn)["dbname"])
+    try:
+        with psycopg.connect(in_db, autocommit=True) as su:
+            su.execute(f"CREATE TABLE elsewhere (id int PRIMARY KEY) TABLESPACE {ts}")
+        with connect(dsn) as c, pytest.raises(UnsupportedSchemaError) as exc:
+            capture_schema(c)
+        assert any("non-default tablespace" in p for p in exc.value.problems), exc.value.problems
+    finally:
+        with psycopg.connect(in_db, autocommit=True) as su:
+            su.execute("DROP TABLE IF EXISTS elsewhere")
+        with psycopg.connect(superuser_dsn, autocommit=True) as su:
+            su.execute(f"DROP TABLESPACE IF EXISTS {ts}")
+
+
+def test_a_foreign_table_is_refused(create_database, superuser_dsn):
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    dsn = create_database()
+    in_db = make_conninfo(superuser_dsn, dbname=conninfo_to_dict(dsn)["dbname"])
+    with psycopg.connect(in_db, autocommit=True) as su:
+        su.execute("CREATE SCHEMA ext; CREATE EXTENSION postgres_fdw SCHEMA ext;"
+                   "CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw;"
+                   "CREATE FOREIGN TABLE public.ft (id int) SERVER remote")
+    with connect(dsn) as c, pytest.raises(UnsupportedSchemaError) as exc:
+        capture_schema(c)
+    assert any("ft: foreign tables are not supported" in p for p in exc.value.problems), exc.value.problems
