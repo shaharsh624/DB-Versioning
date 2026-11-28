@@ -30,5 +30,6 @@ working databases), docs/PHASE3_SPEC.md (built: three-way merge). Next: Phase 4 
 * Verify with an oracle independent of pgv's own logic (e.g. SQL join on note columns in the scenario tests).
 
 ## Layout
-pgv/{core,postgres,identity,merge,storage,cli}, tests/{unit,integration}, benchmarks/, docs/. Python 3.11+,
+pgv/{core,postgres,merge,storage,cli}, tests/{unit,integration}, benchmarks/, docs/. (The Phase 0
+in-memory merge code, pgv/identity, was retired in favour of pgv/merge/three_way.py: decision 36.) Python 3.11+,
 psycopg 3, Typer, pytest, SHA-256, local filesystem object store.

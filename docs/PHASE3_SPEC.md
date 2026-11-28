@@ -1,8 +1,8 @@
 # Phase 3 specification (merge)
 
 STATUS (2026-11-28): **BUILT** on branch `phase-3` (steps A-E), approved design (decisions 27-36).
-All eight acceptance tests pass (tests/integration/test_phase3_acceptance.py). Awaiting the user's
-review before `phase-3` is merged into `main`; decision 36 (retire Phase 0 merge code) is still to ask.
+All eight acceptance tests pass (tests/integration/test_phase3_acceptance.py). Merged into `main`.
+Decision 36 done: the Phase 0 in-memory merge code is retired.
 Decisions 27-36 are listed in section 9 and in docs/decisions.md as "Approved (Phase 3)".
 
 Scope from plan.md section 13, Phase 3: common ancestor calculation, three-way schema and data merge,
