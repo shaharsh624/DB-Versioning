@@ -1,6 +1,8 @@
 # Phase 3 specification (merge)
 
-STATUS (2026-11-28): **APPROVED by the user** (decisions 27-36). Being built on branch `phase-3`.
+STATUS (2026-11-28): **BUILT** on branch `phase-3` (steps A-E), approved design (decisions 27-36).
+All eight acceptance tests pass (tests/integration/test_phase3_acceptance.py). Awaiting the user's
+review before `phase-3` is merged into `main`; decision 36 (retire Phase 0 merge code) is still to ask.
 Decisions 27-36 are listed in section 9 and in docs/decisions.md as "Approved (Phase 3)".
 
 Scope from plan.md section 13, Phase 3: common ancestor calculation, three-way schema and data merge,
@@ -171,3 +173,15 @@ E. CLI `merge`, `update`; then the acceptance tests:
   with DiffTooLargeError. Rows unchanged on both sides are streamed from ours' chunks, never parsed.
 * `update`/reset: the "rebuild" path uses DROP without CASCADE, so a view in another schema on a
   versioned table makes the update fail cleanly instead of dropping the view (tested, planted bug).
+
+## Where the code is
+| Part | Code | Tests |
+|---|---|---|
+| Ancestry, merge base | pgv/core/ancestry.py | unit/test_ancestry.py |
+| In-place reset, `pgv update` | pgv/core/reset.py, worktrees.py | integration/test_update.py |
+| Schema merge | pgv/core/schema_merge.py | unit/test_schema_merge.py, integration/test_schema_merge_pg.py |
+| Data merge plan | pgv/merge/three_way.py | integration/test_three_way.py |
+| Scratch build, readable constraint conflicts | pgv/merge/scratch.py | integration/test_merger.py |
+| Orchestration (fast-forward, publish, update) | pgv/merge/merger.py | integration/test_merger.py |
+| CLI `merge`, `update` | pgv/cli/main.py | integration/test_cli_merge.py, test_phase3_acceptance.py (1) |
+| Acceptance 1-8 | (all of the above) | integration/test_phase3_acceptance.py |
