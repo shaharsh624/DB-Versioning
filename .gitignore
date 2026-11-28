@@ -8,3 +8,6 @@ __pycache__/
 # pgv local object stores / scratch output
 .pgv/
 *.tmp
+
+# hand-run CLI demo (scripts/demo_setup.py)
+demo/
