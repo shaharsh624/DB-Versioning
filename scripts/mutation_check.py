@@ -365,6 +365,27 @@ MUTANTS = [
     ("p3c: sequences not merged with GREATEST", "pgv/merge/three_way.py",
      "        high = max(seq_high.get(n, 0), _high(o), _high(t))", "        high = _high(o)",
      "tests/integration/test_three_way.py::test_staff_8_scenario_and_a_second_merge"),
+    # --- Phase 3 step D: scratch build and merge orchestration ---
+    ("p3d: no readable constraint checks", "pgv/merge/scratch.py",
+     "            conflicts = check_constraints(plan, conn)", "            conflicts = []",
+     "tests/integration/test_merger.py::test_two_carols_are_a_readable_conflict"),
+    ("p3d: CHECK violations not looked for", "pgv/merge/scratch.py",
+     "                if rows:\n                    out.append(MergeConflict(\"check failed\"",
+     "                if False:\n                    out.append(MergeConflict(\"check failed\"",
+     "tests/integration/test_merger.py::test_a_check_broken_only_by_the_combination_of_both_sides"),
+    ("p3d: worktree base moved before the database", "pgv/merge/merger.py",
+     "        repo.meta.publish(repo.id, c.hash, commit, branch, expected=head)        # the branch only",
+     "        repo.meta.publish(repo.id, c.hash, commit, branch, expected=head, worktree=branch)",
+     "tests/integration/test_merger.py::test_a_failed_database_update_after_publishing_is_finished_by_update"),
+    ("p3d: merge result captured with new identities", "pgv/merge/merger.py",
+     "identity_hints=plan.new_records)", "identity_hints=None)",
+     "tests/integration/test_merger.py::test_a_merge_publishes_a_two_parent_commit_and_updates_the_database"),
+    ("p3d: scratch database left behind", "pgv/merge/merger.py",
+     "    finally:\n        ws._drop(scratch)", "    finally:\n        pass",
+     "tests/integration/test_merger.py::test_two_carols_are_a_readable_conflict"),
+    ("p3d: merge over uncommitted work", "pgv/merge/merger.py",
+     "    if not repo.status(dsn, branch, base=head).clean:", "    if False:",
+     "tests/integration/test_merger.py::test_preconditions"),
 ]
 
 if ARGS.only:

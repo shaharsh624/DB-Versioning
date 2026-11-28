@@ -176,12 +176,16 @@ class Workspace:
                 self.repo.meta.delete_branch(self.repo.id, branch, head)
             raise
 
-    def _create_worktree(self, branch: str, head: str, database: str | None) -> Worktree:
-        name = database or self._free_name(database_name_for(self.repo.info.name, branch))
+    def _create_database(self, name: str) -> None:
+        """An EMPTY database (template0) with the init database's encoding and locale."""
         settings = self._template_settings()
         with psycopg.connect(self.server_dsn, autocommit=True) as admin:
             admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING {} LC_COLLATE {} LC_CTYPE {}").format(
                 sql.Identifier(name), *(sql.Literal(v) for v in settings)))
+
+    def _create_worktree(self, branch: str, head: str, database: str | None) -> Worktree:
+        name = database or self._free_name(database_name_for(self.repo.info.name, branch))
+        self._create_database(name)
         dsn = make_conninfo(self.server_dsn, dbname=name)
         try:
             self.repo.restore(head, dsn)
