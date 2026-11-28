@@ -8,8 +8,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from pgv.core.canonical import canonical_json
 from pgv.core.manifest import (
-    ChunkRef, Commit, Manifest, SequenceState, TableEntry, canonical_json, decode_commit, decode_manifest,
+    ChunkRef, Commit, Manifest, SequenceState, TableEntry, decode_commit, decode_manifest,
     encode_commit, encode_manifest,
 )
 from pgv.errors import ManifestFormatError
