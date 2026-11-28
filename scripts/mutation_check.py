@@ -131,6 +131,43 @@ MUTANTS = [
     ("verify ignores key block", "pgv/core/verify.py",
      "                if printed != key:", "                if False:",
      "tests/integration/test_snapshot_restore.py::test_verify_reports_key_block_that_disagrees_with_lines"),
+    # --- step C: metadata database and commit protocol ---
+    ("branch moved without compare-and-swap", "pgv/core/metadata.py",
+     "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s AND commit_id = %s\",\n"
+     "                                (commit_id, repo, branch, expected))",
+     "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s\",\n"
+     "                                (commit_id, repo, branch))",
+     "tests/integration/test_repository.py::test_two_writers_racing_for_the_same_branch"),
+    ("first commit overwrites a racing first commit", "pgv/core/metadata.py",
+     "VALUES (%s, 'branch', %s, %s) ON CONFLICT DO NOTHING\"",
+     "VALUES (%s, 'branch', %s, %s) ON CONFLICT (repository_id, kind, name) DO UPDATE SET commit_id = EXCLUDED.commit_id\"",
+     "tests/integration/test_repository.py::test_two_writers_racing_for_the_same_branch"),
+    # TRUNCATE commits must cascade to commit_parents (foreign key), whose trigger also refuses: remove both
+    ("TRUNCATE of history allowed", "pgv/core/metadata.py",
+     ["CREATE TRIGGER commits_no_truncate BEFORE TRUNCATE ON pgv_meta.commits\n"
+      "    FOR EACH STATEMENT EXECUTE FUNCTION pgv_meta.refuse_change();",
+      "CREATE TRIGGER commit_parents_no_truncate BEFORE TRUNCATE ON pgv_meta.commit_parents\n"
+      "    FOR EACH STATEMENT EXECUTE FUNCTION pgv_meta.refuse_change();"], ["", ""],
+     "tests/integration/test_repository.py::test_commit_history_is_append_only"),
+    ("published although an object is missing", "pgv/core/repository.py",
+     "        if missing:", "        if False:",
+     "tests/integration/test_repository.py::test_commit_is_not_published_if_an_object_is_missing"),
+    ("unchanged database committed anyway", "pgv/core/repository.py",
+     "manifest_blob == encode_manifest(parent_manifest) and not allow_empty:",
+     "manifest_blob == encode_manifest(parent_manifest) and False:",
+     "tests/integration/test_repository.py::test_nothing_to_commit"),
+    ("init creates the repository before checking", "pgv/core/repository.py",
+     "            warnings = capture_schema(conn, schema).warnings     # raises UnsupportedSchemaError",
+     "            warnings = []",
+     "tests/integration/test_repository.py::test_init_refuses_unsupported_database_and_leaves_nothing_behind"),
+    ("failed commit not journaled", "pgv/core/repository.py",
+     "        except BaseException as exc:\n            self._finish(op, \"failed\", error=safe_error(exc))\n            raise\n"
+     "        self._finish(op, \"done\", f\"branch=",
+     "        except BaseException as exc:\n            raise\n        self._finish(op, \"done\", f\"branch=",
+     "tests/integration/test_repository.py::test_failure_right_before_publish_moves_nothing"),
+    ("journal records error messages", "pgv/core/repository.py",
+     '    return f"{name} [{sqlstate}]" if sqlstate else name', '    return f"{name}: {exc}"',
+     "tests/integration/test_repository.py::test_safe_error_never_includes_the_message"),
 ]
 
 failed = 0
