@@ -304,6 +304,27 @@ MUTANTS = [
       "expected=head, worktree=worktree)"],
      ["        if False:", "        head = head", "expected=head)"],
      "tests/integration/test_phase2_acceptance.py::test_5_a_lost_update_is_impossible"),
+    # --- Phase 3 step A: ancestry, reset, update ---
+    ("p3a: every common ancestor counted as a merge base", "pgv/core/ancestry.py",
+     "            dominated |= self.ancestors(c) - {c}", "            pass",
+     "tests/unit/test_ancestry.py::test_linear_and_branching_history"),
+    ("p3a: reload keeps foreign keys while loading", "pgv/core/reset.py",
+     "                for table, c in fks:\n                    conn.execute(sql.SQL(\"ALTER TABLE {} DROP CONSTRAINT {}\")",
+     "                for table, c in []:\n                    conn.execute(sql.SQL(\"ALTER TABLE {} DROP CONSTRAINT {}\")",
+     "tests/integration/test_update.py::test_update_fast_forwards_by_reloading_and_keeps_grants"),
+    ("p3a: rebuild drops dependants with CASCADE", "pgv/core/reset.py",
+     "                    conn.execute(sql.SQL(\"DROP TABLE {}\")", "                    conn.execute(sql.SQL(\"DROP TABLE {} CASCADE\")",
+     "tests/integration/test_update.py::test_rebuild_refuses_when_objects_outside_the_schema_depend_on_it"),
+    ("p3a: update overwrites uncommitted work", "pgv/core/worktrees.py",
+     "        if not self.repo.status(dsn, branch, base=w.base_commit).clean:", "        if False:",
+     "tests/integration/test_update.py::test_update_refuses_uncommitted_work_and_diverged_history"),
+    ("p3a: update ignores diverged history", "pgv/core/worktrees.py",
+     "        if w.base_commit is None or not Ancestry(self.repo.store).is_ancestor(w.base_commit, head):",
+     "        if w.base_commit is None:",
+     "tests/integration/test_update.py::test_update_refuses_uncommitted_work_and_diverged_history"),
+    ("p3a: interrupted update cannot be finished", "pgv/core/worktrees.py",
+     "            if self.repo.status(dsn, branch, base=head).clean:", "            if False:",
+     "tests/integration/test_update.py::test_interrupted_update_is_finished_by_running_it_again"),
 ]
 
 if ARGS.only:

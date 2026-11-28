@@ -233,6 +233,15 @@ class MetadataStore:
                              "FROM pgv_meta.worktrees WHERE repository_id = %s ORDER BY branch", (repo,)).fetchall()
         return {r[0]: Worktree(*r) for r in rows}
 
+    def set_worktree_base(self, repo: UUID, branch: str, expected: str | None, new: str) -> None:
+        """Move a worktree's base from `expected` to `new` (compare-and-swap)."""
+        with self._connect() as c:
+            cur = c.execute("UPDATE pgv_meta.worktrees SET base_commit = %s WHERE repository_id = %s AND branch = %s "
+                            "AND base_commit IS NOT DISTINCT FROM %s", (new, repo, branch, expected))
+            c.commit()
+        if cur.rowcount != 1:
+            raise BranchMovedError(f"the working database of {branch!r} changed meanwhile; its base was not moved")
+
     def remove_worktree(self, repo: UUID, branch: str) -> None:
         with self._connect() as c:
             c.execute("DELETE FROM pgv_meta.worktrees WHERE repository_id = %s AND branch = %s", (repo, branch))

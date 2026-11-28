@@ -363,6 +363,15 @@ def checkout(target: str = typer.Argument(..., help="Branch to switch to."),
     _guard(run)
 
 
+@app.command()
+def update(server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Bring this folder's working database up to its branch head (fast-forward only)."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        typer.echo(ctx.workspace().update(ctx.branch))
+    _guard(run)
+
+
 @worktree_app.command("list")
 def worktree_list(meta: Optional[str] = MetaOpt) -> None:
     """List working databases."""
