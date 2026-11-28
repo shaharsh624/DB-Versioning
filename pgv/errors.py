@@ -49,6 +49,29 @@ class UnsupportedSchemaError(PgvError):
                          + "\n  - ".join(problems))
 
 
+class ChunkTooLargeError(PgvError):
+    """One key range of a table holds more data than the configured limit.
+    Raised instead of letting memory grow without bound (memory use is
+    bounded by ONE chunk by design)."""
+
+
+class RestoreTargetNotEmptyError(PgvError):
+    """Restore only ever writes into an empty database, never over existing objects."""
+
+
+class NothingToCommitError(PgvError):
+    """The database is identical to the branch head; no commit was made."""
+
+
+class BranchMovedError(PgvError):
+    """Another commit moved the branch while this one was being prepared.
+    Nothing was published; capture again on top of the new head and retry."""
+
+
+class RepositoryError(PgvError):
+    """Repository does not exist, already exists, or a ref cannot be resolved."""
+
+
 class ObjectNotFoundError(PgvError):
     """A stored object that a commit refers to is missing from the object store."""
 
