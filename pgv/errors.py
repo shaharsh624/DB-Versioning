@@ -68,6 +68,10 @@ class BranchMovedError(PgvError):
     Nothing was published; capture again on top of the new head and retry."""
 
 
+class DiffTooLargeError(PgvError):
+    """A diff would hold more changed rows in memory than the configured limit."""
+
+
 class RepositoryError(PgvError):
     """Repository does not exist, already exists, or a ref cannot be resolved."""
 
