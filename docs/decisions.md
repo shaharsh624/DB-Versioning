@@ -40,4 +40,4 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 33 | `pgv update` fast-forwards a stale working database to its branch head | Approved (Phase 3) |
 | 34 | Fast-forward when ours is an ancestor of theirs; `--no-ff` forces a merge commit | Approved (Phase 3) |
 | 35 | Merge refuses FKs to non-primary-key columns, and dirty or stale working databases | Approved (Phase 3) |
-| 36 | Phase 0 in-memory merge code retired only after Phase 3 reproduces its scenarios (user asked then) | Approved (Phase 3) |
+| 36 | Phase 0 in-memory merge code retired only after Phase 3 reproduces its scenarios (user asked then) | Done: retired 2026-11-28 after the user's go-ahead (pgv/identity, merge/data_merge.py, postgres/restore.py and their tests); scenarios covered by Phase 3 tests |

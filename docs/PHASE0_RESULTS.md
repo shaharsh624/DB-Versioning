@@ -4,6 +4,12 @@ Environment: PostgreSQL 16.15, Python 3.12, psycopg 3.3, **1 CPU / 4 GB sandbox*
 Absolute speeds will differ on your machine; the ratios are what matter.
 **56 automated tests pass** (unit + integration against real PostgreSQL).
 
+> **Note (2026-11-28):** the experiment CODE for E3, E4 and E5 (in-memory snapshots: `pgv/identity`,
+> `pgv/merge/data_merge.py`, `pgv/postgres/restore.py`) was retired after Phase 3 re-implemented the
+> same rules on chunks and reproduced the scenarios (decision 36). The results below still stand; the
+> live tests for them are tests/integration/test_three_way.py and test_phase3_acceptance.py. Phase 3
+> also found and fixed a hole in the E5 shared-sequence rule (see docs/PHASE3_SPEC.md, findings).
+
 ## Verdicts
 
 | # | Question | Verdict |

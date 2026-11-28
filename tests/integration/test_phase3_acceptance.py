@@ -151,6 +151,7 @@ def test_2_cycles_and_self_references_with_colliding_keys(create_database, datab
 def test_3_sequences_shared_standalone_gaps_and_identity(create_database, databases, tmp_path):
     ws = workspace(create_database, databases, tmp_path, "seq", """
         CREATE SEQUENCE shared_seq; CREATE SEQUENCE standalone START 1000;
+        CREATE SEQUENCE bounded START 500 MINVALUE 500;                     -- never used on either side
         CREATE TABLE sa (id int PRIMARY KEY DEFAULT nextval('shared_seq'), v text);
         CREATE TABLE sb (id int PRIMARY KEY DEFAULT nextval('shared_seq'), v text);
         CREATE TABLE ident (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text);
@@ -170,6 +171,7 @@ def test_3_sequences_shared_standalone_gaps_and_identity(create_database, databa
         assert len(shared) == len(set(shared)) == 6                          # one counter across both tables
         assert c.execute("SELECT nextval('shared_seq')").fetchone()[0] == max(shared) + 1
         assert c.execute("SELECT nextval('standalone')").fetchone()[0] == 1002   # GREATEST(1000, 1001) + 1
+        assert c.execute("SELECT nextval('bounded')").fetchone()[0] == 500      # untouched (setval(499) is illegal)
         assert c.execute("INSERT INTO ident (v) VALUES ('next') RETURNING id").fetchone()[0] == 4
         assert c.execute("INSERT INTO gappy (v) VALUES ('next') RETURNING id").fetchone()[0] == 12  # gaps not reused
         c.rollback()
