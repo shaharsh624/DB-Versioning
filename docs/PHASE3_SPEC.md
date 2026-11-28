@@ -1,7 +1,7 @@
 # Phase 3 specification (merge)
 
-STATUS (2026-11-28): **PROPOSED, awaiting the user's approval.** Nothing in this file is built yet.
-New decisions 27-36 are listed in section 9 and in docs/decisions.md as "Proposed".
+STATUS (2026-11-28): **APPROVED by the user** (decisions 27-36). Being built on branch `phase-3`.
+Decisions 27-36 are listed in section 9 and in docs/decisions.md as "Approved (Phase 3)".
 
 Scope from plan.md section 13, Phase 3: common ancestor calculation, three-way schema and data merge,
 integer primary-key collision detection and remapping, foreign-key rewrite, sequence synchronisation,
