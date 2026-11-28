@@ -1,13 +1,18 @@
-"""The `pgv` command line: a thin layer over pgv.core.repository.Repository.
+"""The `pgv` command line: a thin layer over the core (Repository, Workspace).
 
 This module only parses options, calls the core and prints results; all the
 logic (and all the safety) lives in the core, so a future API or UI gets
 exactly the same behaviour.
 
+A folder is bound to ONE working database (its "worktree", named after its
+branch), like a git checkout.  `commit`, `status` and `diff` act on it;
+`checkout` switches the folder to another branch's database.
+
 Exit codes
   0  success
   1  refused or not possible: unsupported database, nothing to commit, branch
-     moved, non-empty restore target, bad configuration, cannot connect
+     moved, non-empty restore target, uncommitted work, bad configuration,
+     cannot connect, diff too large
   2  stored data is damaged or missing (verify found problems, corrupt or
      missing objects, a restore that failed its integrity checks)
 
@@ -25,20 +30,27 @@ import psycopg
 import typer
 
 from pgv.cli import config as cfgmod
+from pgv.cli.render import render_diff
+from pgv.core.diff import DEFAULT_DIFF_ROW_LIMIT, commit_side, diff, working_side
 from pgv.core.metadata import MetadataStore
 from pgv.core.repository import Repository
+from pgv.core.restorer import load_commit
+from pgv.core.worktrees import Workspace
 from pgv.errors import (
     ChunkFormatError, DataIntegrityError, ManifestFormatError, ObjectCorruptError, ObjectNotFoundError, PgvError,
 )
-from pgv.postgres.connection import mask_dsn
+from pgv.postgres.connection import connect, mask_dsn
 from pgv.storage.local import LocalObjectStore
 
 app = typer.Typer(help="Git-like version control for PostgreSQL schema and data.", no_args_is_help=True,
                   add_completion=False)
+worktree_app = typer.Typer(help="List or remove working databases.", no_args_is_help=True)
+app.add_typer(worktree_app, name="worktree")
 
 EXIT_OK, EXIT_REFUSED, EXIT_DAMAGED = 0, 1, 2
 _DAMAGED = (ObjectNotFoundError, ObjectCorruptError, ChunkFormatError, ManifestFormatError, DataIntegrityError)
 T = TypeVar("T")
+SERVER_ENVS = (cfgmod.ENV_SERVER, cfgmod.ENV_SOURCE)
 
 
 def exit_code_for(exc: BaseException) -> int:
@@ -68,23 +80,45 @@ def _main(repo_dir: Path = typer.Option(Path("."), "--repo-dir", "-C",
     state.repo_dir = repo_dir
 
 
-def _open(meta_flag: str | None) -> tuple[cfgmod.Config, Repository]:
-    cfg = cfgmod.load(state.repo_dir)
-    meta = MetadataStore(cfgmod.pick_dsn(meta_flag, cfgmod.ENV_META, cfg.metadata_dsn, "metadata database"))
-    return cfg, Repository.open(meta, LocalObjectStore(cfg.store_path), cfg.name)
+ServerOpt = typer.Option(None, "--server", "--source", "-s",
+                         help=f"Connection to the server of the working databases (or set {cfgmod.ENV_SERVER}).")
+MetaOpt = typer.Option(None, "--meta", help=f"Metadata database (or set {cfgmod.ENV_META}).")
+
+
+class Ctx:
+    """Configuration + repository for one command; the server connection
+    string is only demanded by commands that touch a working database."""
+
+    def __init__(self, meta_flag: str | None, server_flag: str | None = None) -> None:
+        self.cfg = cfgmod.load(state.repo_dir)
+        meta = MetadataStore(cfgmod.pick_dsn(meta_flag, cfgmod.ENV_META, self.cfg.metadata_dsn, "metadata database"))
+        self.repo = Repository.open(meta, LocalObjectStore(self.cfg.store_path), self.cfg.name)
+        self._server_flag = server_flag
+
+    @property
+    def branch(self) -> str:
+        return self.cfg.worktree
+
+    def workspace(self) -> Workspace:
+        server = cfgmod.pick_dsn(self._server_flag, SERVER_ENVS, self.cfg.server_dsn, "server")
+        ws = Workspace(self.repo, server)
+        if self.branch == "main" and not ws.worktrees():
+            # A Phase 1 repository: register its database as the working database of main.
+            ws.adopt("main", server)
+            typer.echo(f"note: registered {mask_dsn(server)} as the working database of branch main")
+        return ws
+
 
 
 def _short(h: str | None) -> str:
     return h[:12] if h else "none"
 
 
-SourceOpt = typer.Option(None, "--source", "-s", help=f"Database to version (or set {cfgmod.ENV_SOURCE}).")
-MetaOpt = typer.Option(None, "--meta", help=f"Metadata database (or set {cfgmod.ENV_META}).")
-
+# -- init / commit / status / log / restore / verify --------------------------------
 
 @app.command()
 def init(name: str = typer.Option(..., "--name", help="Repository name."),
-         source: Optional[str] = SourceOpt, meta: Optional[str] = MetaOpt,
+         server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt,
          schema: str = typer.Option("public", "--schema", help="Schema to version."),
          store: str = typer.Option("store", "--store", help="Object-store folder (relative to .pgv/).")) -> None:
     """Start versioning a database.  Inspects it first; creates nothing if it cannot be versioned."""
@@ -92,7 +126,7 @@ def init(name: str = typer.Option(..., "--name", help="Repository name."),
         root = state.repo_dir
         if (root / cfgmod.CONFIG_DIR / cfgmod.CONFIG_FILE).exists():
             raise cfgmod.ConfigError(f"{root / cfgmod.CONFIG_DIR} already holds a pgv configuration")
-        src = cfgmod.pick_dsn(source, cfgmod.ENV_SOURCE, None, "source database")
+        src = cfgmod.pick_dsn(server, SERVER_ENVS, None, "database")
         met = cfgmod.pick_dsn(meta, cfgmod.ENV_META, None, "metadata database")
         cfg = cfgmod.Config(root, name, schema, store,
                             None if cfgmod.has_password(src) else src, None if cfgmod.has_password(met) else met)
@@ -100,8 +134,8 @@ def init(name: str = typer.Option(..., "--name", help="Repository name."),
                                          store_uri=str(cfg.store_path))
         cfgmod.save(cfg)
         typer.echo(f"initialised repository {name!r} for schema {schema!r} of {mask_dsn(src)}")
-        typer.echo(f"objects: {cfg.store_path}")
-        for what, dsn, env in (("source", src, cfgmod.ENV_SOURCE), ("metadata", met, cfgmod.ENV_META)):
+        typer.echo(f"objects: {cfg.store_path}; this folder works on branch main")
+        for what, dsn, env in (("server", src, cfgmod.ENV_SERVER), ("metadata", met, cfgmod.ENV_META)):
             if cfgmod.has_password(dsn):
                 typer.echo(f"note: the {what} connection string has a password, so it was not saved; "
                            f"pass it with an option or set {env} for later commands")
@@ -113,15 +147,13 @@ def init(name: str = typer.Option(..., "--name", help="Repository name."),
 @app.command()
 def commit(message: str = typer.Option(..., "--message", "-m", help="Commit message."),
            author: Optional[str] = typer.Option(None, "--author", help="Default: your login name."),
-           branch: str = typer.Option("main", "--branch", "-b"),
            allow_empty: bool = typer.Option(False, "--allow-empty", help="Commit even if nothing changed."),
-           source: Optional[str] = SourceOpt, meta: Optional[str] = MetaOpt) -> None:
-    """Capture the current state of the database as a new commit."""
+           server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Commit this folder's working database to its branch."""
     def run() -> None:
-        cfg, repo = _open(meta)
-        src = cfgmod.pick_dsn(source, cfgmod.ENV_SOURCE, cfg.source_dsn, "source database")
-        r = repo.commit(src, message, author or getpass.getuser(), branch, allow_empty=allow_empty)
-        typer.echo(f"committed {_short(r.commit)} on {branch} (parent {_short(r.parent)})")
+        ctx = Ctx(meta, server)
+        r = ctx.workspace().commit(ctx.branch, message, author or getpass.getuser(), allow_empty=allow_empty)
+        typer.echo(f"committed {_short(r.commit)} on {ctx.branch} (parent {_short(r.parent)})")
         for t, s in r.tables.items():
             typer.echo(f"  {t}: {s.rows} rows (+{s.inserted} ~{s.updated} -{s.deleted}), "
                        f"{s.chunks} chunks, {s.chunks_written} written")
@@ -132,19 +164,23 @@ def commit(message: str = typer.Option(..., "--message", "-m", help="Commit mess
 
 
 @app.command()
-def status(branch: str = typer.Option("main", "--branch", "-b"),
-           source: Optional[str] = SourceOpt, meta: Optional[str] = MetaOpt) -> None:
+def status(server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
     """Show what a commit would change (reads the database, writes nothing)."""
     def run() -> None:
-        cfg, repo = _open(meta)
-        src = cfgmod.pick_dsn(source, cfgmod.ENV_SOURCE, cfg.source_dsn, "source database")
-        s = repo.status(src, branch)
-        typer.echo(f"on branch {branch}, head {_short(s.head)}")
+        ctx = Ctx(meta, server)
+        ws = ctx.workspace()
+        w = ws.worktree(ctx.branch)
+        s = ws.status(ctx.branch)
+        head = ctx.repo.head(ctx.branch)
+        typer.echo(f"on branch {ctx.branch} (database {w.database}), base {_short(w.base_commit)}")
+        if head != w.base_commit:
+            typer.echo(f"warning: branch {ctx.branch} is at {_short(head)}, ahead of this database; committing "
+                       f"is refused until it is brought up to date (merge, Phase 3)")
         if s.clean:
-            typer.echo(f"nothing to commit: the database matches {branch}")
+            typer.echo("nothing to commit: the database matches its base")
             return
         if s.head and s.schema_changed:
-            typer.echo("schema changed")
+            typer.echo("schema changed (see `pgv diff --schema-only`)")
         for t in s.tables_added:
             typer.echo(f"  new table {t}")
         for t in s.tables_removed:
@@ -153,17 +189,18 @@ def status(branch: str = typer.Option("main", "--branch", "-b"),
             typer.echo(f"  {t}: +{st.inserted} ~{st.updated} -{st.deleted} rows")
         if s.sequences_changed:
             typer.echo(f"  sequences changed: {', '.join(s.sequences_changed)}")
-        for w in s.warnings:
-            typer.echo(f"warning: {w}")
+        for warning in s.warnings:
+            typer.echo(f"warning: {warning}")
     _guard(run)
 
 
 @app.command()
-def log(ref: str = typer.Argument("main", help="Branch name or commit id."), meta: Optional[str] = MetaOpt) -> None:
+def log(ref: Optional[str] = typer.Argument(None, help="Branch or commit (default: this folder's branch)."),
+        meta: Optional[str] = MetaOpt) -> None:
     """List the history reachable from a branch or commit, newest first."""
     def run() -> None:
-        _, repo = _open(meta)
-        for h, c in repo.log(ref):
+        ctx = Ctx(meta)
+        for h, c in ctx.repo.log(ref or ctx.branch):
             typer.echo(f"commit {h}")
             if len(c.parents) > 1:
                 typer.echo(f"Merge:  {' '.join(_short(p) for p in c.parents)}")
@@ -182,8 +219,7 @@ def restore(ref: str = typer.Argument(..., help="Branch name or commit id."),
             meta: Optional[str] = MetaOpt) -> None:
     """Rebuild a commit into an empty database, verified before it is kept."""
     def run() -> None:
-        _, repo = _open(meta)
-        r = repo.restore(ref, target)
+        r = Ctx(meta).repo.restore(ref, target)
         typer.echo(f"restored {_short(r.commit)} into {mask_dsn(target)}: {r.tables} tables, {r.rows} rows, verified")
         for w in r.warnings:
             typer.echo(f"warning: {w}")
@@ -191,11 +227,12 @@ def restore(ref: str = typer.Argument(..., help="Branch name or commit id."),
 
 
 @app.command()
-def verify(ref: str = typer.Argument("main", help="Branch name or commit id."), meta: Optional[str] = MetaOpt) -> None:
+def verify(ref: Optional[str] = typer.Argument(None, help="Branch or commit (default: this folder's branch)."),
+           meta: Optional[str] = MetaOpt) -> None:
     """Check a commit's stored objects (no database needed except metadata to resolve names)."""
     def run() -> None:
-        _, repo = _open(meta)
-        report = repo.verify(ref)
+        ctx = Ctx(meta)
+        report = ctx.repo.verify(ref or ctx.branch)
         if report.ok:
             typer.echo(f"ok: {_short(report.commit)}: {report.chunks_checked} chunks, {report.rows_checked} rows checked")
             return
@@ -203,6 +240,149 @@ def verify(ref: str = typer.Argument("main", help="Branch name or commit id."), 
         for p in report.problems:
             typer.echo(f"  - {p}", err=True)
         raise typer.Exit(EXIT_DAMAGED)
+    _guard(run)
+
+
+# -- diff / show ------------------------------------------------------------------------
+
+@app.command("diff")
+def diff_cmd(old: Optional[str] = typer.Argument(None, help="Commit or branch (default: this database's base)."),
+             new: Optional[str] = typer.Argument(None, help="Commit or branch (default: this working database)."),
+             schema_only: bool = typer.Option(False, "--schema-only"),
+             data_only: bool = typer.Option(False, "--data-only"),
+             stat: bool = typer.Option(False, "--stat", help="Counts only (bounded memory)."),
+             table: Optional[list[str]] = typer.Option(None, "--table", "-t", help="Limit the data diff to tables."),
+             limit: int = typer.Option(20, "--limit", help="Rows shown per table."),
+             max_rows: int = typer.Option(DEFAULT_DIFF_ROW_LIMIT, "--max-rows",
+                                          help="Stop if more changed rows than this would be held in memory."),
+             server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Show schema and row differences, matched by record identity.
+
+    No refs: working database vs its base.  One ref: that ref vs the working
+    database.  Two refs: OLD vs NEW."""
+    def run() -> None:
+        if schema_only and data_only:
+            raise cfgmod.ConfigError("--schema-only and --data-only exclude each other")
+        ctx = Ctx(meta, server)
+        tables = {t if "." in t else f"{ctx.repo.info.schema_name}.{t}" for t in table} if table else None
+        opts = dict(tables=tables, limit=max_rows, stat=stat, include_schema=not data_only,
+                    include_data=not schema_only)
+        if new is not None:
+            d = diff(commit_side(ctx.repo.store, ctx.repo.resolve(old)),
+                     commit_side(ctx.repo.store, ctx.repo.resolve(new)), **opts)
+        else:
+            ws = ctx.workspace()
+            w, dsn = ws.bound_dsn(ctx.branch)
+            base = ctx.repo.resolve(old) if old else w.base_commit
+            if base is None:
+                raise cfgmod.ConfigError("nothing to compare with: this branch has no commits yet (try `pgv status`)")
+            parent = load_commit(ctx.repo.store, w.base_commit).manifest if w.base_commit else None
+            with connect(dsn) as conn, working_side(conn, ctx.repo.store, ctx.repo.info.schema_name, parent) as live:
+                d = diff(commit_side(ctx.repo.store, base), live, **opts)
+        for line in render_diff(d, rows=limit, stat=stat):
+            typer.echo(line)
+    _guard(run)
+
+
+@app.command()
+def show(ref: Optional[str] = typer.Argument(None, help="Commit or branch (default: this folder's branch)."),
+         limit: int = typer.Option(20, "--limit", help="Rows shown per table."),
+         meta: Optional[str] = MetaOpt) -> None:
+    """Show one commit and what it changed compared with its first parent."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        h = ctx.repo.resolve(ref or ctx.branch)
+        loaded = load_commit(ctx.repo.store, h)
+        c = loaded.commit
+        typer.echo(f"commit {h}")
+        typer.echo(f"Author: {c.author}")
+        typer.echo(f"Date:   {c.time.strftime('%Y-%m-%d %H:%M:%S')} UTC   (PostgreSQL {c.pg_major})")
+        typer.echo(f"Parents: {' '.join(_short(p) for p in c.parents) or 'none (first commit)'}")
+        typer.echo("")
+        for line in c.message.splitlines() or [""]:
+            typer.echo(f"    {line}")
+        typer.echo("")
+        if not c.parents:
+            for t, e in loaded.manifest.tables.items():
+                typer.echo(f"table {t}: {e.rows} rows")
+            return
+        for line in render_diff(diff(commit_side(ctx.repo.store, c.parents[0]), commit_side(ctx.repo.store, h)),
+                                rows=limit):
+            typer.echo(line)
+    _guard(run)
+
+
+# -- branches, checkout, worktrees -------------------------------------------------------
+
+@app.command()
+def branch(name: Optional[str] = typer.Argument(None, help="Branch to create (or delete with -d)."),
+           start: Optional[str] = typer.Option(None, "--from", help="Start point (default: this folder's branch)."),
+           delete: bool = typer.Option(False, "-d", "--delete", help="Delete the branch."),
+           force: bool = typer.Option(False, "--force", help="With -d: delete even if its commits become unreachable."),
+           meta: Optional[str] = MetaOpt) -> None:
+    """List branches, create one, or delete one."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        ws = Workspace(ctx.repo, "")          # branch bookkeeping needs no server connection
+        if name is None:
+            for b in ws.branches():
+                mark = "*" if b.name == ctx.branch else " "
+                where = f"  database {b.worktree.database}" if b.worktree else ""
+                typer.echo(f"{mark} {b.name:20} {_short(b.head)}{where}")
+            return
+        if delete:
+            ws.delete_branch(name, force=force)
+            typer.echo(f"deleted branch {name}")
+            return
+        head = ws.create_branch(name, start or ctx.branch)
+        typer.echo(f"created branch {name} at {_short(head)} (no database yet: `pgv checkout {name}` makes one)")
+    _guard(run)
+
+
+@app.command()
+def checkout(target: str = typer.Argument(..., help="Branch to switch to."),
+             create: bool = typer.Option(False, "-b", help="Create the branch first."),
+             start: Optional[str] = typer.Option(None, "--from", help="With -b: start point (default: this branch)."),
+             database: Optional[str] = typer.Option(None, "--database", help="Name for a new working database."),
+             no_check: bool = typer.Option(False, "--no-check",
+                                           help="Skip checking the current database for uncommitted changes."),
+             server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Switch this folder to another branch's working database (created the first time)."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        ws = ctx.workspace()
+        leaving = ctx.branch
+        if not no_check and leaving != target and leaving in ws.worktrees() and not ws.status(leaving).clean:
+            typer.echo(f"note: {leaving}'s database has uncommitted changes; they stay there until you come back")
+        w, created = ws.checkout(target, create=create, from_ref=(start or leaving) if create else None,
+                                 database=database)
+        ctx.cfg.worktree = target
+        cfgmod.save(ctx.cfg)
+        made = f" (new database, restored from {_short(w.base_commit)})" if created else ""
+        typer.echo(f"switched to branch {target}: database {w.database}{made}")
+    _guard(run)
+
+
+@worktree_app.command("list")
+def worktree_list(meta: Optional[str] = MetaOpt) -> None:
+    """List working databases."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        for b, w in ctx.repo.meta.worktrees(ctx.repo.id).items():
+            mark = "*" if b == ctx.branch else " "
+            origin = "created by pgv" if w.created_by_pgv else "your database"
+            typer.echo(f"{mark} {b:20} {w.database:30} base {_short(w.base_commit)}  ({origin})")
+    _guard(run)
+
+
+@worktree_app.command("remove")
+def worktree_remove(target: str = typer.Argument(..., help="Branch whose working database to remove."),
+                    force: bool = typer.Option(False, "--force", help="Even with uncommitted changes."),
+                    server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Remove a working database (dropped only if pgv created it)."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        typer.echo(ctx.workspace().remove(target, force=force, current=ctx.branch))
     _guard(run)
 
 

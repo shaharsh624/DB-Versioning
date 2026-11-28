@@ -46,7 +46,7 @@ def test_full_workflow(tmp_path, env, create_database):
     assert "initialised repository 'demo'" in r.output
 
     r = pgv(tmp_path, env, "status")
-    assert r.exit_code == 0 and "head none" in r.output and "new table public.staff" in r.output
+    assert r.exit_code == 0 and "base none" in r.output and "new table public.staff" in r.output
 
     r = pgv(tmp_path, env, "commit", "-m", "first", "--author", "ann")
     assert r.exit_code == 0, r.output
@@ -110,7 +110,7 @@ def test_refusals_exit_with_code_1(tmp_path, env, create_database):
     assert r.exit_code == EXIT_REFUSED and "not empty" in r.output
 
     r = pgv(tmp_path, {cfgmod.ENV_META: env[cfgmod.ENV_META]}, "commit", "-m", "no source")
-    assert r.exit_code == EXIT_REFUSED and cfgmod.ENV_SOURCE in r.output
+    assert r.exit_code == EXIT_REFUSED and cfgmod.ENV_SERVER in r.output
 
     r = pgv(tmp_path / "elsewhere", env, "log")
     assert r.exit_code == EXIT_REFUSED and "pgv init" in r.output
@@ -145,7 +145,7 @@ def test_passwords_are_never_written_or_printed(tmp_path, env, create_database):
 def test_password_free_dsns_are_remembered(tmp_path):
     cfg = cfgmod.Config(tmp_path, "demo", "public", "objects", "host=db dbname=app user=me", None)
     cfgmod.save(cfg)
-    assert cfgmod.load(tmp_path).source_dsn == "host=db dbname=app user=me"
+    assert cfgmod.load(tmp_path).server_dsn == "host=db dbname=app user=me"
     with pytest.raises(cfgmod.ConfigError, match="password"):
         cfgmod.save(cfgmod.Config(tmp_path, "demo", "public", "objects", "host=db password=s3cret", None))
     assert "s3cret" not in (tmp_path / ".pgv" / "config.toml").read_text(encoding="utf-8")
