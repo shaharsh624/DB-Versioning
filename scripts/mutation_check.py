@@ -288,6 +288,21 @@ MUTANTS = [
     ("cli2: Phase 1 folders not upgraded", "pgv/cli/main.py",
      "        if self.branch == \"main\" and not ws.worktrees():", "        if False:",
      "tests/integration/test_cli_phase2.py::test_phase1_folder_is_upgraded_on_first_use"),
+    # --- Phase 2 step D: acceptance tests (independent SQL oracle) ---
+    ("p2 acceptance: diff ignores all but the first columns", "pgv/core/diff.py",
+     "        cols = tuple((c, va[c], vb[c]) for c in common if va[c] != vb[c])",
+     "        cols = tuple((c, va[c], vb[c]) for c in common[:3] if va[c] != vb[c])",
+     "tests/integration/test_phase2_acceptance.py::test_2_data_diff_equals_an_sql_oracle"),
+    ("p2 acceptance: records matched by key instead of identity", "pgv/core/diff.py",
+     "            out[u] = (k, line)", "            out[UUID(int=k + 1)] = (k, line)",
+     "tests/integration/test_phase2_acceptance.py::test_3_two_branches_creating_staff_8_are_reported_as_different_records"),
+    # Two guards stop it: the early base check AND publish's compare-and-swap on the worktree's base.
+    # Removing only one is not a regression (the other still refuses), so this mutant removes both.
+    ("p2 acceptance: lost update", "pgv/core/repository.py",
+     ["        if base is not HEAD and base != head:", "        head = head if base is HEAD else base",
+      "expected=head, worktree=worktree)"],
+     ["        if False:", "        head = head", "expected=head)"],
+     "tests/integration/test_phase2_acceptance.py::test_5_a_lost_update_is_impossible"),
 ]
 
 if ARGS.only:
