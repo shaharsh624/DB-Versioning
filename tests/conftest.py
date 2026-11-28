@@ -81,7 +81,13 @@ def databases():
     dbs = _Databases()
     yield dbs
     for name in dbs.created:
-        drop_database(ADMIN_DSN, name)      # handles autovacuum for a non-superuser owner
+        try:
+            drop_database(ADMIN_DSN, name)  # handles autovacuum for a non-superuser owner
+        except psycopg.Error:
+            if not SUPERUSER_DSN:           # e.g. a planted bug broke drop_database itself
+                raise
+            with psycopg.connect(SUPERUSER_DSN, autocommit=True) as su:
+                su.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
 @pytest.fixture
