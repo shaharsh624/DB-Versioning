@@ -168,9 +168,8 @@ MUTANTS = [
      "            warnings = []",
      "tests/integration/test_repository.py::test_init_refuses_unsupported_database_and_leaves_nothing_behind"),
     ("failed commit not journaled", "pgv/core/repository.py",
-     "        except BaseException as exc:\n            self._finish(op, \"failed\", error=safe_error(exc))\n            raise\n"
-     "        self._finish(op, \"done\", f\"branch=",
-     "        except BaseException as exc:\n            raise\n        self._finish(op, \"done\", f\"branch=",
+     "                    op.finished = True\n                    self._finish(op.id, \"failed\", error=safe_error(exc))",
+     "                    op.finished = True",
      "tests/integration/test_repository.py::test_failure_right_before_publish_moves_nothing"),
     ("journal records error messages", "pgv/core/repository.py",
      '    return f"{name} [{sqlstate}]" if sqlstate else name', '    return f"{name}: {exc}"',
