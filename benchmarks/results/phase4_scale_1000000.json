@@ -1,0 +1,183 @@
+{
+ "rows": 1000000,
+ "database MB": 158,
+ "generate seconds": 17,
+ "machine": {
+  "os": "Windows-11-10.0.26300-SP0",
+  "cpus": 8,
+  "python": "3.12.10",
+  "ram GB": 15.8,
+  "docker cpus": 8,
+  "docker ram GB": 7.7,
+  "postgres": "16.14 (Debian 16.14-1.pgdg13+1)"
+ },
+ "results": [
+  {
+   "step": "init",
+   "seconds": 0.25,
+   "peak MB": 39,
+   "store objects": 0,
+   "store MB": 0.0
+  },
+  {
+   "step": "commit first",
+   "seconds": 16.13,
+   "peak MB": 61,
+   "chunks written": 4936,
+   "objects": 4939,
+   "MB written": 48.7,
+   "store objects": 4939,
+   "store MB": 48.7
+  },
+  {
+   "step": "commit unchanged",
+   "seconds": 40.47,
+   "peak MB": 44,
+   "result": "nothing to commit (no objects written)",
+   "store objects": 4939,
+   "store MB": 48.7
+  },
+  {
+   "step": "commit 0.1% local",
+   "seconds": 33.62,
+   "peak MB": 44,
+   "chunks written": 6,
+   "objects": 8,
+   "MB written": 0.3,
+   "store objects": 4947,
+   "store MB": 49.0
+  },
+  {
+   "step": "commit 0.1% scattered",
+   "seconds": 14.26,
+   "peak MB": 44,
+   "chunks written": 890,
+   "objects": 892,
+   "MB written": 9.2,
+   "store objects": 5839,
+   "store MB": 58.2
+  },
+  {
+   "step": "commit 1% append",
+   "seconds": 13.13,
+   "peak MB": 44,
+   "chunks written": 51,
+   "objects": 53,
+   "MB written": 0.4,
+   "store objects": 5892,
+   "store MB": 58.6
+  },
+  {
+   "step": "status",
+   "seconds": 6.3,
+   "peak MB": 43,
+   "tables changed": 1,
+   "store objects": 5892,
+   "store MB": 58.6
+  },
+  {
+   "step": "diff working",
+   "seconds": 6.58,
+   "peak MB": 45,
+   "rows changed": 1001,
+   "store objects": 5892,
+   "store MB": 58.6
+  },
+  {
+   "step": "commit after status",
+   "seconds": 6.78,
+   "peak MB": 45,
+   "chunks written": 6,
+   "objects": 8,
+   "MB written": 0.3,
+   "store objects": 5900,
+   "store MB": 58.8
+  },
+  {
+   "step": "diff commits",
+   "seconds": 1.63,
+   "peak MB": 47,
+   "rows changed": 11889,
+   "chunks read": 1838,
+   "chunks skipped": 3579,
+   "store objects": 5900,
+   "store MB": 58.8
+  },
+  {
+   "step": "restore latest",
+   "seconds": 6.54,
+   "peak MB": 42,
+   "rows": 1010000,
+   "store objects": 5900,
+   "store MB": 58.8
+  },
+  {
+   "step": "restore oldest",
+   "seconds": 6.41,
+   "peak MB": 42,
+   "rows": 1000000,
+   "store objects": 5900,
+   "store MB": 58.8
+  },
+  {
+   "step": "checkout new branch",
+   "seconds": 6.74,
+   "peak MB": 42,
+   "store objects": 5900,
+   "store MB": 58.8
+  },
+  {
+   "step": "prepare merge: commit both branches",
+   "seconds": 14.02,
+   "peak MB": 44,
+   "store objects": 6132,
+   "store MB": 60.9
+  },
+  {
+   "step": "merge",
+   "seconds": 29.6,
+   "peak MB": 110,
+   "kind": "merge",
+   "renumbered": 1000,
+   "rows changed": 2400,
+   "store objects": 6140,
+   "store MB": 61.2
+  },
+  {
+   "step": "fast-forward feature (in-place reset)",
+   "seconds": 13.0,
+   "peak MB": 45,
+   "kind": "fast-forward",
+   "store objects": 6140,
+   "store MB": 61.2
+  },
+  {
+   "step": "gc report",
+   "seconds": 0.55,
+   "peak MB": 45,
+   "reachable objects": 6140,
+   "unreachable": 0,
+   "deleted": 0,
+   "store objects": 6140,
+   "store MB": 61.2
+  },
+  {
+   "step": "gc apply",
+   "seconds": 0.54,
+   "peak MB": 45,
+   "reachable objects": 6140,
+   "unreachable": 0,
+   "deleted": 0,
+   "store objects": 6140,
+   "store MB": 61.2
+  },
+  {
+   "step": "doctor (verify all)",
+   "seconds": 27.16,
+   "peak MB": 44,
+   "findings": 0,
+   "store objects": 6140,
+   "store MB": 61.2
+  }
+ ]
+}

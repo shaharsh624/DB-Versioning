@@ -11,3 +11,6 @@ __pycache__/
 
 # hand-run CLI demo (scripts/demo_setup.py)
 demo/
+
+# Phase 4b benchmark working folders (object stores, state)
+benchmarks/.work/
