@@ -23,7 +23,8 @@ Core logic only: no printing, no CLI.  Logging carries ids and counts only.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import UUID
@@ -44,6 +45,13 @@ from pgv.storage.object_store import ObjectKind, ObjectStore, is_object_hash
 log = logging.getLogger("pgv")
 
 HEAD = object()          # "the branch's current head", as opposed to an explicit base commit
+
+
+class _Op:
+    """A running journal entry: its id, and the detail to record when it is done."""
+
+    def __init__(self, op_id: int) -> None:
+        self.id, self.detail, self.finished = op_id, None, False
 
 
 @dataclass
@@ -113,6 +121,7 @@ class Repository:
     def commit(self, source_dsn: str, message: str, author: str, branch: str = "main", *,
                base: str | None | object = HEAD, worktree: str | None = None,
                allow_empty: bool = False, max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+               progress: Callable[[str, int], None] | None = None, timeout: str | None = None,
                _before_publish: Callable[[], None] | None = None) -> CommitResult:
         """Commit the database at `source_dsn` onto `branch`.
 
@@ -123,23 +132,16 @@ class Repository:
         only when ONE database ever feeds the branch (Phase 1 usage)."""
         if not message.strip():
             raise RepositoryError("a commit message is required")
-        op = self.meta.start_operation(self.id, "commit", f"branch={branch}")
-        try:
+        with self.operation("commit", f"branch={branch}", gc_shared=True) as op:
             result = self._commit(source_dsn, message, author, branch, base, worktree, allow_empty,
-                                  max_chunk_bytes, _before_publish)
-        except NothingToCommitError:
-            self._finish(op, "done", "nothing to commit")
-            raise
-        except BaseException as exc:
-            self._finish(op, "failed", error=safe_error(exc))
-            raise
-        self._finish(op, "done", f"branch={branch} commit={result.commit} objects_written={result.objects_written}")
+                                  max_chunk_bytes, _before_publish, progress, timeout)
+            op.detail = f"branch={branch} commit={result.commit} objects_written={result.objects_written}"
         log.info("commit %s on %s (%d objects, %d bytes written)", result.commit[:12], branch,
                  result.objects_written, result.bytes_written)
         return result
 
     def _commit(self, source_dsn, message, author, branch, base, worktree, allow_empty, max_chunk_bytes,
-                before_publish):
+                before_publish, progress=None, timeout=None):
         head = self.head(branch)
         if base is not HEAD and base != head:
             raise BranchMovedError(
@@ -152,7 +154,7 @@ class Repository:
         with connect(source_dsn) as conn:
             pg_major = server_major(conn)
             snap: SnapshotResult = snapshot(conn, self.store, self.info.schema_name, parent_manifest,
-                                            max_chunk_bytes=max_chunk_bytes)
+                                            max_chunk_bytes=max_chunk_bytes, progress=progress, timeout=timeout)
         manifest_blob = encode_manifest(snap.manifest)
         if parent_manifest is not None and manifest_blob == encode_manifest(parent_manifest) and not allow_empty:
             raise NothingToCommitError(f"nothing to commit: the database is identical to {branch} ({head[:12]})")
@@ -170,6 +172,32 @@ class Repository:
         return CommitResult(c.hash, head, branch, snap.warnings, snap.tables,
                             snap.objects_written + int(m.created) + int(c.created),
                             snap.bytes_written + m.stored_bytes + c.stored_bytes)
+
+    @contextmanager
+    def operation(self, kind: str, detail: str, *, gc_shared: bool = False) -> Iterator["_Op"]:
+        """Journal an operation and hold its locks while it runs (Phase 4a).
+
+        The journal entry is finished (done/failed) while the locks are still
+        held, so `doctor` never sees a live operation without its lock."""
+        op = _Op(self.meta.start_operation(self.id, kind, detail))
+        try:
+            with self.meta.operation_locks(op.id, gc_shared=gc_shared):
+                try:
+                    yield op
+                except NothingToCommitError:
+                    op.finished = True
+                    self._finish(op.id, "done", "nothing to commit")
+                    raise
+                except BaseException as exc:
+                    op.finished = True
+                    self._finish(op.id, "failed", error=safe_error(exc))
+                    raise
+                op.finished = True
+                self._finish(op.id, "done", op.detail)
+        except BaseException as exc:            # could not even take the locks: still journal it
+            if not op.finished:
+                self._finish(op.id, "failed", error=safe_error(exc))
+            raise
 
     def _finish(self, op: int, status: str, detail: str | None = None, error: str | None = None) -> None:
         try:
@@ -193,14 +221,10 @@ class Repository:
 
     def restore(self, ref: str, target_dsn: str) -> RestoreResult:
         commit = self.resolve(ref)
-        op = self.meta.start_operation(self.id, "restore", f"commit={commit}")
-        try:
+        with self.operation("restore", f"commit={commit}") as op:
             with connect(target_dsn) as conn:
                 result = restore(self.store, commit, conn)
-        except BaseException as exc:
-            self._finish(op, "failed", error=safe_error(exc))
-            raise
-        self._finish(op, "done", f"commit={commit} tables={result.tables} rows={result.rows}")
+            op.detail = f"commit={commit} tables={result.tables} rows={result.rows}"
         log.info("restored %s (%d tables, %d rows)", commit[:12], result.tables, result.rows)
         return result
 

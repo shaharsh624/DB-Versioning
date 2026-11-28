@@ -29,6 +29,8 @@ The metadata database should be separate from the databases being versioned
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -39,6 +41,8 @@ from pgv.core.manifest import Commit
 from pgv.errors import BranchMovedError, RepositoryError
 
 MIGRATION_LOCK = 0x7067_7601          # arbitrary constant: "pgv" + 1
+GC_LOCK = 0x7067_7602                 # shared: commits/merges writing objects; exclusive: gc sweeping
+OP_LOCK_BASE = 1 << 40                # + operation id: held while that operation's process is alive
 
 _V1 = r"""
 CREATE SCHEMA IF NOT EXISTS pgv_meta;
@@ -337,6 +341,55 @@ class MetadataStore:
         with self._connect(autocommit=True) as c:
             c.execute("UPDATE pgv_meta.operations SET status = %s, finished_at = now(), "
                       "detail = coalesce(%s, detail), error = %s WHERE id = %s", (status, detail, error, op_id))
+
+    def set_operation_detail(self, op_id: int, detail: str) -> None:
+        with self._connect(autocommit=True) as c:
+            c.execute("UPDATE pgv_meta.operations SET detail = %s WHERE id = %s", (detail, op_id))
+
+    def mark_abandoned(self, op_id: int) -> bool:
+        """Mark a 'running' operation whose process is gone as failed/abandoned."""
+        with self._connect(autocommit=True) as c:
+            cur = c.execute("UPDATE pgv_meta.operations SET status = 'failed', finished_at = now(), "
+                            "error = 'abandoned (its process ended without finishing)' "
+                            "WHERE id = %s AND status = 'running'", (op_id,))
+        return cur.rowcount == 1
+
+    # -- locks ---------------------------------------------------------------------
+    # PostgreSQL ADVISORY locks: named locks that PostgreSQL holds for a session until it
+    # disconnects, whatever happens to the process (a crash ends the session, which frees them).
+    @contextmanager
+    def operation_locks(self, op_id: int, *, gc_shared: bool, wait: str = "30s") -> Iterator[None]:
+        """Held for the whole life of an operation: the operation lock tells `doctor` the
+        process is alive; the shared GC lock keeps `gc` from sweeping while objects are
+        written but not yet published."""
+        with self._connect(autocommit=True) as c:
+            c.execute("SELECT set_config('lock_timeout', %s, false)", (wait,))
+            c.execute("SELECT pg_advisory_lock(%s)", (OP_LOCK_BASE + op_id,))
+            if gc_shared:
+                try:
+                    c.execute("SELECT pg_advisory_lock_shared(%s)", (GC_LOCK,))
+                except psycopg.errors.LockNotAvailable:
+                    raise RepositoryError(f"garbage collection is running; try again in a moment "
+                                          f"(waited {wait})") from None
+            yield
+
+    def operation_alive(self, op_id: int) -> bool:
+        with self._connect(autocommit=True) as c:
+            got = c.execute("SELECT pg_try_advisory_lock(%s)", (OP_LOCK_BASE + op_id,)).fetchone()[0]
+            if got:
+                c.execute("SELECT pg_advisory_unlock(%s)", (OP_LOCK_BASE + op_id,))
+        return not got
+
+    @contextmanager
+    def gc_exclusive(self, wait: str = "10s") -> Iterator[None]:
+        with self._connect(autocommit=True) as c:
+            c.execute("SELECT set_config('lock_timeout', %s, false)", (wait,))
+            try:
+                c.execute("SELECT pg_advisory_lock(%s)", (GC_LOCK,))
+            except psycopg.errors.LockNotAvailable:
+                raise RepositoryError(f"a commit or merge is writing objects; garbage collection waited {wait} "
+                                      f"and gave up. Nothing was deleted; try again later.") from None
+            yield
 
     def operations(self, repo: UUID) -> list[Operation]:
         with self._connect() as c:

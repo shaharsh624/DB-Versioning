@@ -33,6 +33,7 @@ Known limits (snapshot mode, see context.md section 4):
 from __future__ import annotations
 
 import hashlib
+import time
 import uuid as uuidlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ from pgv.postgres.schema import Schema, Table, capture_schema, encode_schema
 from pgv.storage.object_store import ObjectKind, ObjectStore
 
 DEFAULT_MAX_CHUNK_BYTES = 64 * 1024 * 1024
+SLOW_CAPTURE_SECONDS = 600.0
 PK_CHANGE_CHECK_LIMIT = 100_000      # rows per side remembered for the PK-change heuristic
 
 
@@ -113,15 +115,27 @@ class _PkChangeDetector:
 def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public",
              parent: Manifest | None = None, *, new_uuid: Callable[[], UUID] = uuidlib.uuid4,
              max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
-             identity_hints: dict[str, dict[int, UUID]] | None = None) -> SnapshotResult:
+             identity_hints: dict[str, dict[int, UUID]] | None = None,
+             progress: Callable[[str, int], None] | None = None, timeout: str | None = None,
+             slow_after: float = SLOW_CAPTURE_SECONDS) -> SnapshotResult:
     """Capture `schema` into `store`.  Writes chunk and schema objects only;
     the caller writes the manifest/commit and publishes (see repository.py).
 
     `identity_hints` (used by merge): table -> key -> record UUID for rows the
     parent does not have.  When given, it is STRICT: a new key without a hint
-    is an error, because a merge result must keep exactly the merged identities."""
+    is an error, because a merge result must keep exactly the merged identities.
+
+    Long captures (decision 40): `progress(table, rows_so_far)` is called as
+    chunks are cut; `timeout` (e.g. "30min") cancels the capture after that
+    long; a capture that held its snapshot longer than `slow_after` seconds
+    adds a warning, because an open snapshot delays VACUUM on the source.
+    Cancelling (timeout, Ctrl-C, pg_cancel_backend) rolls back the read-only
+    transaction; objects already written are left for garbage collection."""
     ensure_pinned(conn)
+    started = time.monotonic()
     with consistent_read(conn):
+        if timeout:
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", (timeout,))
         cap = capture_schema(conn, schema)
         put = store.put(ObjectKind.SCHEMA, encode_schema(cap.schema))
         result = SnapshotResult(Manifest(put.hash), cap.schema, put.hash, list(cap.warnings))
@@ -132,12 +146,16 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
             prev = parent.tables.get(key) if parent else None
             hints = identity_hints.get(key, {}) if identity_hints is not None else None
             tables[key], stats, warns = _snapshot_table(conn, store, cap.schema, table, prev, new_uuid,
-                                                        max_chunk_bytes, result, hints)
+                                                        max_chunk_bytes, result, hints, progress)
             result.tables[key] = stats
             result.warnings.extend(warns)
         # LAST: sequences show live values, which are >= anything used by the rows read above
         sequences = {cap.schema.qualified(n): _read_sequence(conn, schema, n) for n in cap.schema.sequences}
     result.manifest = Manifest(put.hash, tables, sequences)
+    elapsed = time.monotonic() - started
+    if elapsed > slow_after:
+        result.warnings.append(f"the capture held one snapshot open for {elapsed / 60:.1f} minutes; while it is open "
+                               f"PostgreSQL cannot VACUUM newer row versions on the source database")
     return result
 
 
@@ -155,7 +173,7 @@ def _read_sequence(conn: psycopg.Connection, schema: str, name: str) -> Sequence
 
 def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev: TableEntry | None,
                     new_uuid: Callable[[], UUID], max_chunk_bytes: int, result: SnapshotResult,
-                    hints: dict[int, UUID] | None = None):
+                    hints: dict[int, UUID] | None = None, progress: Callable[[str, int], None] | None = None):
     qname = schema.qualified(table.name)
     cols = [c.name for c in table.columns]
     pk_index = cols.index(table.pk)
@@ -211,6 +229,9 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
         blob = encode_chunk(chunk)
         if old_ref is not None and blob == old_blob:
             h = old_ref.hash                                         # unchanged: reuse, write nothing
+            touch = getattr(store, "touch", None)
+            if touch is not None:
+                touch(h)                                             # ... but mark it as used (GC grace)
         else:
             p = store.put(ObjectKind.CHUNK, blob)
             h = p.hash
@@ -222,6 +243,8 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
         stats.rows += chunk.rows
         stats.chunks += 1
         seen_buckets.add(bucket)
+        if progress is not None:
+            progress(qname, stats.rows)
 
     if width is not None:
         query = sql.SQL("COPY (SELECT {cols} FROM {t} ORDER BY {pk}) TO STDOUT").format(

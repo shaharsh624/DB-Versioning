@@ -1,6 +1,7 @@
 # Phase 4 specification (reliability and scale)
 
-STATUS (2026-11-28): **APPROVED by the user** (decisions 37-43). 4a being built on branch `phase-4`.
+STATUS (2026-11-28): **APPROVED by the user** (decisions 37-43). **4a BUILT** on branch `phase-4`;
+4b (measurement) not started. Findings while building 4a are listed at the end of this file.
 Decisions 37-43 are listed in section 7 and in docs/decisions.md as "Approved (Phase 4)".
 
 plan.md section 13, Phase 4: crash recovery; garbage collection by object reachability; large-table
@@ -152,3 +153,30 @@ network fails halfway (objects are content-addressed, so a retry simply continue
    tested for real.
 
 4b's "acceptance" is the benchmark report itself plus your decision on which optimisations to build.
+
+## Findings while building 4a
+* **Real bug, found only by running as an ordinary user:** `DROP DATABASE ... WITH (FORCE)` fails with
+  "permission denied to terminate process" whenever PostgreSQL's autovacuum worker is busy in that
+  database (it often is, right after a big load), because an ordinary role may not end another role's
+  session. pgv uses it for scratch merge databases and `worktree remove`, so both could fail at random
+  for normal users. Fixed in `connection.drop_database()`: fall back to a plain DROP (which asks
+  autovacuum to stop, allowed for anyone) and retry briefly. Deterministic test + planted bug.
+* **Robustness bug:** `doctor` walked history with the same code as `gc` and crashed on a damaged
+  COMMIT object, i.e. on the very damage it is meant to report. It now walks tolerantly and reports an
+  unreadable commit as a finding.
+* Every commit, restore and merge now holds two PostgreSQL advisory locks for its whole life: an
+  operation lock (so `doctor` knows exactly whether a "running" journal entry still has a live process;
+  a crash ends the session, which frees the lock) and, for writers, the shared GC lock. The journal
+  entry is finished while the locks are still held, so no live operation ever looks abandoned.
+* Merges write the scratch database's name to their journal entry BEFORE creating it, so `doctor
+  --repair` can find and drop it after a crash.
+
+## Where the 4a code is
+| Part | Code | Tests |
+|---|---|---|
+| Non-superuser setup, DROP fallback | scripts/setup_test_postgres.ps1, tests/conftest.py, connection.drop_database | integration/test_drop_database.py, test_schema_capture.py (tablespace, foreign table) |
+| Operation and GC locks | core/metadata.py, core/repository.py (operation) | integration/test_gc.py, test_doctor.py |
+| Garbage collection | core/gc.py, storage/local.py (iter_objects, delete, touch) | integration/test_gc.py |
+| Doctor | core/doctor.py | integration/test_doctor.py |
+| Long captures | core/snapshotter.py (progress, timeout, slow warning) | integration/test_capture_controls.py |
+| CLI `gc`, `doctor`, `commit --timeout/-q` | cli/main.py | integration/test_cli_gc_doctor.py |
