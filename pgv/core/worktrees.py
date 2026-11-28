@@ -28,14 +28,20 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from pgv.core.ancestry import Ancestry
 from pgv.core.metadata import Worktree
 from pgv.core.repository import CommitResult, Repository
+from pgv.core.reset import ResetResult, reset_database
 from pgv.core.status import StatusReport
 from pgv.errors import RepositoryError, UnsupportedSchemaError
 from pgv.postgres.connection import connect, database_identity
 
 _BAD_BRANCH = re.compile(r"[\s\x00-\x1f\x7f]")
 MAX_BRANCH = 200
+
+
+def _short(h: str | None) -> str:
+    return h[:12] if h else "none"
 
 
 class WorktreeMismatchError(RepositoryError):
@@ -112,6 +118,35 @@ class Workspace:
     def commit(self, branch: str, message: str, author: str, **kw) -> CommitResult:
         w, dsn = self.bound_dsn(branch)
         return self.repo.commit(dsn, message, author, branch, base=w.base_commit, worktree=branch, **kw)
+
+    def reset_to(self, branch: str, commit: str) -> ResetResult:
+        """Replace the working database's content by `commit` and make it the
+        base.  The caller has checked there is no uncommitted work."""
+        w, dsn = self.bound_dsn(branch)
+        with connect(dsn) as conn:
+            result = reset_database(self.repo.store, commit, conn)
+        self.repo.meta.set_worktree_base(self.repo.id, branch, w.base_commit, commit)
+        return result
+
+    def update(self, branch: str) -> str:
+        """Fast-forward a stale working database to its branch head (decision 33)."""
+        w, dsn = self.bound_dsn(branch)
+        head = self.repo.head(branch)
+        if head is None or head == w.base_commit:
+            return f"{branch} is up to date"
+        if w.base_commit is None or not Ancestry(self.repo.store).is_ancestor(w.base_commit, head):
+            raise RepositoryError(f"the working database of {branch!r} is not an ancestor of the branch head "
+                                  f"({_short(w.base_commit)} vs {_short(head)}): the histories diverged, which needs "
+                                  f"a merge, not an update")
+        if not self.repo.status(dsn, branch, base=w.base_commit).clean:
+            if self.repo.status(dsn, branch, base=head).clean:
+                # a previous update reloaded the data but could not record the new base: just record it
+                self.repo.meta.set_worktree_base(self.repo.id, branch, w.base_commit, head)
+                return f"{branch}: database already matched {_short(head)}; recorded it as the base"
+            raise RepositoryError(f"the working database of {branch!r} has uncommitted changes; commit them first "
+                                  f"(they would be overwritten)")
+        r = self.reset_to(branch, head)
+        return f"updated {branch} from {_short(w.base_commit)} to {_short(head)} ({r.mode}, {r.rows} rows)"
 
     def checkout(self, branch: str, *, create: bool = False, from_ref: str | None = None,
                  database: str | None = None) -> tuple[Worktree, bool]:
