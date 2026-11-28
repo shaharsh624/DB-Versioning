@@ -386,6 +386,20 @@ MUTANTS = [
     ("p3d: merge over uncommitted work", "pgv/merge/merger.py",
      "    if not repo.status(dsn, branch, base=head).clean:", "    if False:",
      "tests/integration/test_merger.py::test_preconditions"),
+    # --- Phase 3 step E: CLI and acceptance tests ---
+    ("p3e: merge conflicts exit 0", "pgv/cli/main.py",
+     "                typer.echo(f\"  - {c}\", err=True)\n            if any(",
+     "                typer.echo(f\"  - {c}\", err=True)\n            return\n            if any(",
+     "tests/integration/test_cli_merge.py::test_merge_conflicts_dry_run_and_prefer_on_the_command_line"),
+    ("p3e acceptance: blind replace of references", "pgv/merge/three_way.py",
+     "                    fields[col] = str(k).encode()", "                    fields[col] = str(v.hint).encode()",
+     "tests/integration/test_phase3_acceptance.py::test_1_staff_8_scenario_through_the_command_line_two_rounds"),
+    ("p3e acceptance: shared sequence per table only", "pgv/merge/three_way.py",
+     "            for q2 in tables:\n                other =", "            for q2 in [q]:\n                other =",
+     "tests/integration/test_phase3_acceptance.py::test_3_sequences_shared_standalone_gaps_and_identity"),
+    ("p3e acceptance: criss-cross merged with an arbitrary base", "pgv/core/ancestry.py",
+     "        if len(bases) > 1:", "        if False:",
+     "tests/integration/test_phase3_acceptance.py::test_7_database_equals_the_merge_commit_fast_forward_update_and_criss_cross"),
 ]
 
 if ARGS.only:
