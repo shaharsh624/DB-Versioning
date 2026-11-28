@@ -153,3 +153,21 @@ E. CLI `merge`, `update`; then the acceptance tests:
 | 34 | Fast-forward when ours is an ancestor of theirs (no merge commit unless `--no-ff`) | Yes |
 | 35 | Merge refuses FKs to non-primary-key columns, dirty or stale working databases | Yes |
 | 36 | Phase 0's in-memory merge modules are retired only after Phase 3 passes the same scenarios (asked then) | Yes |
+
+## Findings and clarifications while building (steps A-C)
+* **A hole in the Phase 0 numbering rule, fixed (decision 12 now really holds):** with a sequence
+  shared by several tables, a theirs-only key was checked for collisions only in ITS table. If the
+  branches inserted into the tables in a different order, the same number could end up used twice
+  (e.g. ours `b.4`, theirs `a.4`). Phase 0's own test passed only because both branches inserted in the
+  same order. Collisions are now checked, and new numbers drawn, per SEQUENCE across all tables that
+  use it. Planted bug "shared sequence checked per table only" proves the test catches it.
+* Numbering example made explicit (Staff #8): A's new allocations are 81-95, B's are 81-100. Only B's
+  81-95 collide and get 101-115; B's 96-100 are free on ours and keep their numbers (decision 9 says a
+  theirs-only record keeps its number when ours does not use it). The total is 115 either way.
+* The snapshotter accepts STRICT identity hints (table -> key -> record UUID) for rows the parent
+  does not have: capturing a merge result keeps exactly the merged identities, and a row without a
+  known identity is an error, never a silently invented UUID.
+* Changed rows are held in memory during a merge (they are the merge); above 1,000,000 the merge stops
+  with DiffTooLargeError. Rows unchanged on both sides are streamed from ours' chunks, never parsed.
+* `update`/reset: the "rebuild" path uses DROP without CASCADE, so a view in another schema on a
+  versioned table makes the update fail cleanly instead of dropping the view (tested, planted bug).
