@@ -167,3 +167,20 @@ D. Phase 2 acceptance tests (below), then the full suite and all planted bugs, t
 | 24 | Schema diff is readable only; no SQL migration generation in Phase 2 | Yes |
 | 25 | Data diff matches by record UUID, reads only differing chunks, 1M changed-row limit | Yes |
 | 26 | `commit --branch` removed: a worktree commits only to its own branch | Yes |
+
+## Clarifications made while building (step B)
+* All worktrees of a repository live on ONE server: the server of the database given to `init`.
+  pgv reaches it through one connection string and only swaps the database name per worktree.
+* `worktree remove` of a database pgv did not create (the one given to `init`) only UNREGISTERS
+  it; pgv never drops a database it did not create, even with `--force`. (Safer than section 1,
+  which allowed `--force`.)
+* New working databases are created from `template0` (guaranteed empty, unlike `template1`, which an
+  installation may have filled), with the same encoding and libc locale as the init database, so text
+  sorts and compares the same way. Databases using the ICU locale provider are refused for now.
+* One worktree per branch is enforced by the metadata (primary key on branch).
+* `checkout -b` is all or nothing: if creating or restoring the new database fails, the database is
+  dropped and the new branch pointer is removed again.
+* A server is identified by its `system_identifier` (readable by ordinary roles on PostgreSQL 16);
+  if a server refuses that, pgv falls back to host and port.
+* The low-level `Repository.commit(..., base=HEAD)` keeps Phase 1 behaviour for single-database use;
+  everything that goes through a worktree passes its base.

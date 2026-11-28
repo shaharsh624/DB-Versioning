@@ -1,0 +1,239 @@
+"""Working databases ("worktrees") and branches (Phase 2, decisions 19-23).
+
+A worktree is one PostgreSQL database that belongs to one branch, plus its
+BASE: the commit its content came from.
+
+  * One database per branch (decision 20).  `checkout` switches to the
+    branch's database and creates it (from the branch head) the first time; it
+    never restores over an existing database, so nothing uncommitted is lost.
+  * Commits from a worktree use its base as the parent and publish only if the
+    branch is still there (decision 19); the base moves to the new commit in
+    the same metadata transaction.  A stale worktree is refused, never merged
+    silently (merging is Phase 3).
+  * A worktree is bound to its server's system identifier and its database's
+    OID (decision 22): a dropped and re-created database of the same name is
+    not mistaken for the old one.
+  * All worktrees of a repository live on one server, reached through
+    `server_dsn` (any connection string to that server; the database name in
+    it is replaced per worktree).  Creating databases needs CREATEDB.
+  * pgv drops only databases it created itself; removing the worktree of the
+    original database (the one given to `init`) only unregisters it.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+
+from pgv.core.metadata import Worktree
+from pgv.core.repository import CommitResult, Repository
+from pgv.core.status import StatusReport
+from pgv.errors import RepositoryError, UnsupportedSchemaError
+from pgv.postgres.connection import connect, database_identity
+
+_BAD_BRANCH = re.compile(r"[\s\x00-\x1f\x7f]")
+MAX_BRANCH = 200
+
+
+class WorktreeMismatchError(RepositoryError):
+    """The database found under a worktree's name is not the registered one."""
+
+
+def check_branch_name(name: str) -> str:
+    if not name or len(name) > MAX_BRANCH or _BAD_BRANCH.search(name) or ".." in name:
+        raise RepositoryError(f"invalid branch name {name!r}: it must be 1-{MAX_BRANCH} characters, without "
+                              f"spaces, control characters or '..'")
+    return name
+
+
+def database_name_for(repo: str, branch: str) -> str:
+    """`<repo>_<branch>`: lowercase, anything but a-z0-9 becomes '_', at most 63 bytes."""
+    base = re.sub(r"[^a-z0-9]+", "_", f"{repo}_{branch}".lower()).strip("_") or "pgv"
+    return base[:63]
+
+
+@dataclass
+class BranchInfo:
+    name: str
+    head: str
+    worktree: Worktree | None
+
+
+class Workspace:
+    def __init__(self, repo: Repository, server_dsn: str) -> None:
+        self.repo, self.server_dsn = repo, server_dsn
+
+    # -- worktrees --------------------------------------------------------------------
+    def worktrees(self) -> dict[str, Worktree]:
+        return self.repo.meta.worktrees(self.repo.id)
+
+    def worktree(self, branch: str) -> Worktree:
+        w = self.worktrees().get(branch)
+        if w is None:
+            raise RepositoryError(f"branch {branch!r} has no working database; use `checkout {branch}`")
+        return w
+
+    def dsn(self, w: Worktree) -> str:
+        return make_conninfo(self.server_dsn, dbname=w.database)
+
+    def bound_dsn(self, branch: str) -> tuple[Worktree, str]:
+        """The worktree and its connection string, after checking that the
+        database there is really the registered one."""
+        w = self.worktree(branch)
+        dsn = self.dsn(w)
+        try:
+            with connect(dsn) as conn:
+                server, name, oid = database_identity(conn)
+        except psycopg.OperationalError:
+            raise WorktreeMismatchError(f"the working database {w.database!r} of branch {branch!r} cannot be "
+                                        f"reached (dropped?). `worktree remove {branch}` unregisters it.") from None
+        if (server, name, oid) != (w.server_id, w.database, w.database_oid):
+            raise WorktreeMismatchError(
+                f"database {w.database!r} is not the working database registered for branch {branch!r} "
+                f"(it was dropped and re-created, or this is another server). Nothing was done.")
+        return w, dsn
+
+    def adopt(self, branch: str, database_dsn: str) -> Worktree:
+        """Register an existing database as the worktree of `branch`, based on
+        the branch head (used to upgrade Phase 1 repositories)."""
+        with connect(database_dsn) as conn:
+            server, name, oid = database_identity(conn)
+        w = Worktree(check_branch_name(branch), server, name, oid, self.repo.head(branch), created_by_pgv=False)
+        self.repo.meta.add_worktree(self.repo.id, w)
+        return w
+
+    def status(self, branch: str) -> StatusReport:
+        w, dsn = self.bound_dsn(branch)
+        return self.repo.status(dsn, branch, base=w.base_commit)
+
+    def commit(self, branch: str, message: str, author: str, **kw) -> CommitResult:
+        w, dsn = self.bound_dsn(branch)
+        return self.repo.commit(dsn, message, author, branch, base=w.base_commit, worktree=branch, **kw)
+
+    def checkout(self, branch: str, *, create: bool = False, from_ref: str | None = None,
+                 database: str | None = None) -> tuple[Worktree, bool]:
+        """Return the worktree of `branch` (creating the branch first when
+        `create`), and whether a new database was made."""
+        check_branch_name(branch)
+        if create:
+            start = self.repo.resolve(from_ref) if from_ref else None
+            if start is None:
+                raise RepositoryError("a new branch needs a starting commit: pass the branch or commit to start from")
+            self.repo.meta.create_branch(self.repo.id, branch, start)
+        elif from_ref is not None:
+            raise RepositoryError("a starting point is only used when creating a branch")
+        existing = self.worktrees().get(branch)
+        if existing is not None:
+            if database and database != existing.database:
+                raise RepositoryError(f"branch {branch!r} already works in database {existing.database!r}")
+            self.bound_dsn(branch)
+            return existing, False
+        head = self.repo.head(branch)
+        if head is None:
+            raise RepositoryError(f"branch {branch!r} does not exist (or has no commits yet)")
+        try:
+            return self._create_worktree(branch, head, database), True
+        except BaseException:
+            if create:                                # all or nothing: no branch without its database
+                self.repo.meta.delete_branch(self.repo.id, branch, head)
+            raise
+
+    def _create_worktree(self, branch: str, head: str, database: str | None) -> Worktree:
+        name = database or self._free_name(database_name_for(self.repo.info.name, branch))
+        settings = self._template_settings()
+        with psycopg.connect(self.server_dsn, autocommit=True) as admin:
+            admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING {} LC_COLLATE {} LC_CTYPE {}").format(
+                sql.Identifier(name), *(sql.Literal(v) for v in settings)))
+        dsn = make_conninfo(self.server_dsn, dbname=name)
+        try:
+            self.repo.restore(head, dsn)
+            with connect(dsn) as conn:
+                server, dbname, oid = database_identity(conn)
+            w = Worktree(branch, server, dbname, oid, head, created_by_pgv=True)
+            self.repo.meta.add_worktree(self.repo.id, w)
+        except BaseException:
+            self._drop(name)                          # never leave a half-made database behind
+            raise
+        return w
+
+    def _template_settings(self) -> tuple[str, str, str]:
+        """New databases copy the encoding and libc locale of the server
+        connection's database, so text sorts and compares the same way."""
+        with psycopg.connect(self.server_dsn) as c:
+            # datlocprovider exists from PostgreSQL 15; older servers only have libc ('c')
+            row = c.execute("SELECT pg_encoding_to_char(d.encoding), d.datcollate, d.datctype, "
+                            "coalesce(to_jsonb(d) ->> 'datlocprovider', 'c') "
+                            "FROM pg_database d WHERE d.datname = current_database()").fetchone()
+        encoding, collate, ctype, provider = row
+        if provider != "c":
+            raise UnsupportedSchemaError("server", [
+                f"the database uses the {'ICU' if provider == 'i' else provider!r} locale provider; creating working "
+                f"databases with the same locale is only supported for the libc provider yet"])
+        return encoding, collate, ctype
+
+    def _free_name(self, wanted: str) -> str:
+        with psycopg.connect(self.server_dsn) as c:
+            taken = {r[0] for r in c.execute("SELECT datname FROM pg_database")}
+        if wanted not in taken:
+            return wanted
+        for i in range(2, 1000):
+            candidate = f"{wanted[:63 - len(str(i)) - 1]}_{i}"
+            if candidate not in taken:
+                return candidate
+        raise RepositoryError(f"no free database name like {wanted!r}")
+
+    def _drop(self, name: str) -> None:
+        with psycopg.connect(self.server_dsn, autocommit=True) as admin:
+            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+
+    def remove(self, branch: str, *, force: bool = False, current: str | None = None) -> str:
+        """Remove `branch`'s worktree.  Returns what was done."""
+        if branch == current:
+            raise RepositoryError(f"{branch!r} is this folder's current working database; check out another "
+                                  f"branch first")
+        w = self.worktree(branch)
+        reachable = True
+        try:
+            self.bound_dsn(branch)
+        except WorktreeMismatchError:
+            reachable = False                         # gone or replaced: nothing of ours to drop
+        if reachable and not force and not self.status(branch).clean:
+            raise RepositoryError(f"the working database of {branch!r} has uncommitted changes; commit them or "
+                                  f"pass force")
+        if reachable and w.created_by_pgv:
+            self._drop(w.database)
+            done = f"dropped database {w.database!r}"
+        else:
+            done = f"unregistered database {w.database!r} (pgv did not create it, so it was kept)" \
+                if reachable else f"unregistered missing database {w.database!r}"
+        self.repo.meta.remove_worktree(self.repo.id, branch)
+        return done
+
+    # -- branches ---------------------------------------------------------------------
+    def branches(self) -> list[BranchInfo]:
+        wts = self.worktrees()
+        return [BranchInfo(n, h, wts.get(n)) for n, h in self.repo.meta.branches(self.repo.id).items()]
+
+    def create_branch(self, name: str, from_ref: str) -> str:
+        start = self.repo.resolve(from_ref)
+        self.repo.meta.create_branch(self.repo.id, check_branch_name(name), start)
+        return start
+
+    def delete_branch(self, name: str, *, force: bool = False) -> None:
+        head = self.repo.head(name)
+        if head is None:
+            raise RepositoryError(f"no branch named {name!r}")
+        if name in self.worktrees():
+            raise RepositoryError(f"branch {name!r} still has a working database; remove it first")
+        if not force:
+            others = [h for n, h in self.repo.meta.branches(self.repo.id).items() if n != name]
+            reachable = set()
+            for h in others:
+                reachable.update(c for c, _ in self.repo.log(h))
+            if head not in reachable:
+                raise RepositoryError(f"branch {name!r} has commits no other branch contains; deleting it would "
+                                      f"make them unreachable (pass force to delete anyway; the objects stay)")
+        self.repo.meta.delete_branch(self.repo.id, name, head)
