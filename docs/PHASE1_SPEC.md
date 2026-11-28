@@ -1,10 +1,12 @@
 # Phase 1 specification (milestone 1: commit, restore, verify)
 
-STATUS: designed and partly written in an earlier session, but that code was LOST
-(sandbox reset before it was saved). Only Phase 0 code is in this repo. Rebuild
-Phase 1 from this spec, test-first, against a real PostgreSQL. Decisions 1,3,4,6-18
-in docs/decisions.md are APPROVED by the user, including changes 13, 14, 15 (key
-ranges, raw COPY lines, constraints after load) and the chunk-size rule (10).
+STATUS (2026-11-28): REBUILT from this spec on branch `phase-1` (steps A-D). All six milestone 1
+acceptance tests pass (tests/integration/test_milestone1_acceptance.py), judged by an oracle independent
+of pgv's own code (tests/integration/oracle.py). Full suite: 277 tests; 48 planted bugs all caught
+(scripts/mutation_check.py). Awaiting the user's review before the CLI and merge integration; `phase-1`
+is not merged into `main` yet. Decisions 1,3,4,6-18 in docs/decisions.md are APPROVED by the user,
+including changes 13, 14, 15 (key ranges, raw COPY lines, constraints after load) and the chunk-size
+rule (10). Clarifications made while rebuilding are listed at the end of this file.
 
 ## Scope of milestone 1
 * Schema `public` only (configurable name), single-column INTEGER primary keys only.
@@ -91,11 +93,24 @@ in the store are the source of truth for history; only branch pointers live sole
 6 restore refuses non-empty target; unsupported database refused and `init` leaves no repository behind;
   commits record server major version; logs contain no passwords or row data (mask_dsn helper).
 
-## Known state when the code was lost
-Unit tests (store, chunks, manifest) and 25 schema-capture tests had passed. Snapshotter, restorer,
-repository and metadata were written but only 2 acceptance tests had run; one failed because my test
-assumed >100 chunks for a 30,000-row table and 99 were produced (test bug: relax to >50). The rest of
-the acceptance suite was never run, so expect real bugs there.
+## History
+The first implementation was lost in a sandbox reset; only this spec survived. The lesson from it
+(a test that assumed a number of chunks) is followed in the rebuild: tests assert behaviour, such as
+"only touched chunks are rewritten", never a chunk count.
+
+## Where the code is (rebuild)
+| Spec part | Code | Tests |
+|---|---|---|
+| Object store | pgv/storage/object_store.py, local.py | tests/unit/test_object_store.py |
+| Chunk format, buckets, width | pgv/core/chunks.py | tests/unit/test_chunks.py, integration/test_chunks_postgres.py |
+| Manifest, commit, canonical JSON | pgv/core/manifest.py, canonical.py | tests/unit/test_manifest.py |
+| Schema capture, refusals | pgv/postgres/schema.py | integration/test_schema_capture.py, unit/test_schema_model.py |
+| Two-phase DDL | pgv/postgres/ddl.py | integration/test_schema_capture.py |
+| Snapshotter | pgv/core/snapshotter.py | integration/test_snapshot_restore.py |
+| Restorer, offline verify | pgv/core/restorer.py, verify.py | integration/test_snapshot_restore.py |
+| Metadata DB | pgv/core/metadata.py | integration/test_repository.py |
+| Commit protocol | pgv/core/repository.py | integration/test_repository.py |
+| Acceptance 1-6 | (all of the above) | integration/test_milestone1_acceptance.py |
 
 ## After milestone 1
 CLI (Typer: init, status, commit, log, restore, verify), then diff, branches + isolated working

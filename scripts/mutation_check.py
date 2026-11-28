@@ -168,6 +168,39 @@ MUTANTS = [
     ("journal records error messages", "pgv/core/repository.py",
      '    return f"{name} [{sqlstate}]" if sqlstate else name', '    return f"{name}: {exc}"',
      "tests/integration/test_repository.py::test_safe_error_never_includes_the_message"),
+    # --- step D: acceptance tests judged by the independent oracle ---
+    # Each mutant ALSO disables pgv's own post-restore check for the same thing, to prove the
+    # acceptance tests catch the bug on their own, not only through pgv's self-verification.
+    ("sequences not restored, self-check off", "pgv/core/restorer.py",
+     ['                conn.execute("SELECT setval(', "    for qname, want in manifest.sequences.items():"],
+     ['                if False: conn.execute("SELECT setval(', "    for qname, want in {}.items():"],
+     "tests/integration/test_milestone1_acceptance.py::test_1_restore_equals_source_and_behaves_the_same"),
+    ("indexes not restored, self-check off", "pgv/core/restorer.py",
+     ["            for stmt in post_data(schema):\n                conn.execute(stmt)",
+      "    if encode_schema(capture_schema(conn, schema.name).schema) != loaded.schema_blob:"],
+     # index statements are plain sql.SQL (verbatim pg_get_indexdef text); all others are sql.Composed
+     ["            for stmt in post_data(schema):\n                if not isinstance(stmt, sql.SQL): conn.execute(stmt)",
+      "    if False:"],
+     "tests/integration/test_milestone1_acceptance.py::test_1_restore_equals_source_and_behaves_the_same"),
+    ("data not verified and a chunk skipped", "pgv/core/restorer.py",
+     ["            copy.write(chunk.data)", "    if digest.rows != entry.rows or digest.hexdigest() != entry.digest:\n"
+      "        raise DataIntegrityError(f\"{qname}: stored",
+      "        if digest.rows != entry.rows or digest.hexdigest() != entry.digest:\n"
+      "            raise DataIntegrityError(f\"{qname}: data read back"],
+     # only from invoice: no foreign key points at it, so PostgreSQL's own re-check cannot notice
+     ["            copy.write(chunk.data) if (ref.bucket % 7 or 'invoice' not in qname) else None",
+      "    if False:\n        raise DataIntegrityError(f\"{qname}: stored",
+      "        if False:\n            raise DataIntegrityError(f\"{qname}: data read back"],
+     "tests/integration/test_milestone1_acceptance.py::test_3_every_historical_commit_restores_exactly_from_its_own_objects"),
+    ("identities reassigned every commit", "pgv/core/snapshotter.py",
+     "            u = old_ids.get(k)", "            u = None",
+     "tests/integration/test_milestone1_acceptance.py::test_2_storage_is_shared_and_only_touched_chunks_are_written"),
+    ("racing writers both win", "pgv/core/metadata.py",
+     "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s AND commit_id = %s\",\n"
+     "                                (commit_id, repo, branch, expected))",
+     "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s\",\n"
+     "                                (commit_id, repo, branch))",
+     "tests/integration/test_milestone1_acceptance.py::test_4c_two_writers_really_racing"),
 ]
 
 failed = 0

@@ -8,7 +8,9 @@ docs/PHASE1_SPEC.md (what to build next).
 * Work incrementally, phase by phase. Explain what/why before building; stop for approval at gates.
 * Never silently change a decision in context.md/decisions.md: explain and propose first.
 * Real PostgreSQL integration tests, no mocks standing in for core behaviour. Tests need PGV_TEST_DSN
-  (a server where the user can CREATE DATABASE); see tests/conftest.py.
+  (a server where the user can CREATE DATABASE); see tests/conftest.py. On this Windows machine:
+  `scripts/setup_test_postgres.ps1 -Docker` (container pgv-test, port 55432; use 127.0.0.1, not
+  localhost, which hangs with Docker Desktop), then `.venv\Scripts\python.exe -m pytest`.
 * Never guess identity: report ambiguity. Never publish an incomplete commit/merge. Never blind-replace
   integers: remap foreign keys via record identity. Never assume equal integer PKs on two branches are the same row.
 * Refuse what cannot be versioned, with a clear error. Do not leave TODOs while claiming completeness.
@@ -18,6 +20,9 @@ docs/PHASE1_SPEC.md (what to build next).
 
 ## Working habits that paid off
 * Run a mutation check: plant the bug a test is meant to catch and confirm the test fails.
+  Add each one to scripts/mutation_check.py and run it after every step.
+* Git: `main`, one branch per phase (`phase-1`), feature branches `phase-1-<feature>` merged into the
+  phase branch. Never add a Claude co-author line. Merge a phase into main only after the user approves.
 * Pin the session (DateStyle ISO, IntervalStyle iso_8601, extra_float_digits 1, bytea hex, TimeZone UTC,
   UTF8): unpinned text differs and silently breaks fingerprints (pgv/postgres/connection.py).
 * Sequences ignore transaction snapshots: read them after the table data.
