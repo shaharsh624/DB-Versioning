@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pgv"
+version = "0.0.1"
+description = "Git-like version control for PostgreSQL schema and data"
+requires-python = ">=3.11"
+dependencies = ["psycopg[binary]>=3.2", "typer>=0.12"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["pgv*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

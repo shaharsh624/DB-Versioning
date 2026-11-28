@@ -1,0 +1,81 @@
+{
+ "setup": {
+  "rows": 1000000,
+  "build_s": 7.274602542000025,
+  "db_mb": 119.120399
+ },
+ "template": {
+  "default (WAL_LOG)": 0.3029452359999709,
+  "STRATEGY file_copy": 0.12599312800000462
+ },
+ "dump": {
+  "dump_s": 1.834106114000008,
+  "restore_s": 1.6248831049999808,
+  "dump_mb": 12.425607
+ },
+ "parsed": {
+  "rows": 1000000,
+  "capture_s": 1.9760743100000013,
+  "digest_s": 0.9284739860000286,
+  "load_s": 0.8192902580000236,
+  "peak_rss_mb": 416.140625
+ },
+ "raw": {
+  "commit1": {
+   "capture_s": 3.1154655990000037,
+   "build_s": 0.1313317020009208,
+   "hash_s": 0.04312616400159186,
+   "compress_s": 0.5152115570001001,
+   "write_s": 0.4629087890004939,
+   "new": 1217,
+   "reused": 0,
+   "new_bytes": 33617673,
+   "raw_bytes": 63923169,
+   "rows": 1000000,
+   "chunks": 1217,
+   "seconds": 4.2680438110031105
+  },
+  "peak_rss_after_commit1_mb": 266.33203125,
+  "rebuild_identity_map_s": 0.38162788800002545,
+  "commit2_nochange": {
+   "capture_s": 1.5217217960000085,
+   "build_s": 0.1120310399996356,
+   "hash_s": 0.03596891500063748,
+   "compress_s": 0.0,
+   "write_s": 0.0,
+   "new": 0,
+   "reused": 1217,
+   "new_bytes": 0,
+   "raw_bytes": 0,
+   "rows": 1000000,
+   "chunks": 1217,
+   "seconds": 1.7667402110000126,
+   "same_manifest": true
+  },
+  "commit3_small_change": {
+   "capture_s": 1.4910248400000228,
+   "build_s": 0.12099227000004475,
+   "hash_s": 0.03882325799958153,
+   "compress_s": 0.1488090709996186,
+   "write_s": 0.14522042300006888,
+   "new": 409,
+   "reused": 812,
+   "new_bytes": 9642532,
+   "raw_bytes": 19622445,
+   "rows": 1005000,
+   "chunks": 1221,
+   "seconds": 2.0501207629999953
+  },
+  "objects_total": 1626,
+  "store_mb": 43.260205,
+  "peak_rss_mb": 335.921875,
+  "restore_bare_copy_s": 0.7547126680000247,
+  "post_load_s": {
+   "primary keys": 0.247270278999963,
+   "indexes": 0.4197209480000197,
+   "foreign keys": 0.20624846600003366
+  },
+  "restore_constraints_first_s": 7.201466117999985,
+  "verified_identical": true
+ }
+}

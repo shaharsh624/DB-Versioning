@@ -1,0 +1,28 @@
+# pgv: Git-like version control for PostgreSQL (schema + data)
+
+Read first, in this order: docs/context.md, docs/plan.md (the user's original design, authoritative),
+docs/decisions.md (decision log with status), docs/PHASE0_RESULTS.md (experiment results),
+docs/PHASE1_SPEC.md (what to build next).
+
+## Rules (from the user; non-negotiable)
+* Work incrementally, phase by phase. Explain what/why before building; stop for approval at gates.
+* Never silently change a decision in context.md/decisions.md: explain and propose first.
+* Real PostgreSQL integration tests, no mocks standing in for core behaviour. Tests need PGV_TEST_DSN
+  (a server where the user can CREATE DATABASE); see tests/conftest.py.
+* Never guess identity: report ambiguity. Never publish an incomplete commit/merge. Never blind-replace
+  integers: remap foreign keys via record identity. Never assume equal integer PKs on two branches are the same row.
+* Refuse what cannot be versioned, with a clear error. Do not leave TODOs while claiming completeness.
+* Logs must never contain passwords or row data.
+* The user is learning: explain important mechanisms and PostgreSQL internals in plain, non-jargony language,
+  and be honest about limits and cost.
+
+## Working habits that paid off
+* Run a mutation check: plant the bug a test is meant to catch and confirm the test fails.
+* Pin the session (DateStyle ISO, IntervalStyle iso_8601, extra_float_digits 1, bytea hex, TimeZone UTC,
+  UTF8): unpinned text differs and silently breaks fingerprints (pgv/postgres/connection.py).
+* Sequences ignore transaction snapshots: read them after the table data.
+* Verify with an oracle independent of pgv's own logic (e.g. SQL join on note columns in the scenario tests).
+
+## Layout
+pgv/{core,postgres,identity,merge,storage,cli}, tests/{unit,integration}, benchmarks/, docs/. Python 3.11+,
+psycopg 3, Typer, pytest, SHA-256, local filesystem object store.

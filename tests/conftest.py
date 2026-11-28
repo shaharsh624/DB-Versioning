@@ -1,0 +1,71 @@
+"""Shared fixtures.  Integration tests need a REAL PostgreSQL server; if one
+is not reachable the whole run stops with a clear message rather than
+silently skipping.  Point PGV_TEST_DSN at any server where the user can
+create databases (the default matches the local test setup)."""
+from __future__ import annotations
+
+import os
+import time
+import uuid
+
+import psycopg
+import pytest
+from psycopg import errors, sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+# 127.0.0.1 rather than localhost: on Windows, localhost tries IPv6 first, which
+# can hang (Docker Desktop) or add seconds to every connection.
+ADMIN_DSN = os.environ.get("PGV_TEST_DSN", "postgresql://pgv:pgv@127.0.0.1:5432/postgres")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _require_postgres() -> None:
+    try:
+        with psycopg.connect(ADMIN_DSN, connect_timeout=5) as c:
+            c.execute("SELECT 1")
+    except psycopg.Error as exc:
+        pytest.exit(f"PostgreSQL not reachable at PGV_TEST_DSN: {exc}", returncode=2)
+
+
+class _Databases:
+    def __init__(self) -> None:
+        self.created: list[str] = []
+
+    def create(self, prefix: str = "pgv_test") -> str:
+        name = f"{prefix}_{uuid.uuid4().hex[:12]}"
+        with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
+            c.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        self.created.append(name)
+        return make_conninfo(ADMIN_DSN, dbname=name)
+
+    def clone(self, source_dsn: str, prefix: str = "pgv_clone") -> str:
+        """New database with the same structure, data and sequence state.
+        The source must have no open connections (PostgreSQL rule)."""
+        src = conninfo_to_dict(source_dsn)["dbname"]
+        name = f"{prefix}_{uuid.uuid4().hex[:12]}"
+        for attempt in range(10):  # a background worker can briefly touch the source
+            try:
+                with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
+                    c.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}")
+                              .format(sql.Identifier(name), sql.Identifier(src)))
+                break
+            except errors.ObjectInUse:
+                if attempt == 9:
+                    raise
+                time.sleep(0.3)
+        self.created.append(name)
+        return make_conninfo(ADMIN_DSN, dbname=name)
+
+
+@pytest.fixture
+def databases():
+    dbs = _Databases()
+    yield dbs
+    with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
+        for name in dbs.created:
+            c.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+@pytest.fixture
+def create_database(databases):
+    return databases.create

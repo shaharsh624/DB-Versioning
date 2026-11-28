@@ -1,0 +1,105 @@
+# Phase 1 specification (milestone 1: commit, restore, verify)
+
+STATUS: designed and partly written in an earlier session, but that code was LOST
+(sandbox reset before it was saved). Only Phase 0 code is in this repo. Rebuild
+Phase 1 from this spec, test-first, against a real PostgreSQL. Decisions 1,3,4,6-18
+in docs/decisions.md are APPROVED by the user, including changes 13, 14, 15 (key
+ranges, raw COPY lines, constraints after load) and the chunk-size rule (10).
+
+## Scope of milestone 1
+* Schema `public` only (configurable name), single-column INTEGER primary keys only.
+* REFUSE (clear error naming every problem, never silently skip): tables with no PK,
+  composite or non-integer PKs, views, materialized views, functions/procedures, triggers,
+  domains, range/composite types, rules, RLS/policies, partitioning/inheritance,
+  unlogged tables, table storage parameters, generated columns, non-default column
+  collations, NOT VALID constraints, invalid indexes, FKs to another schema, money and
+  other unsupported column types. WARN (not refuse) about comments and GRANTs, which are
+  not preserved.
+* Why non-integer keys are refused: the approved fallback ("bucket by record UUID") cannot
+  locate a row's bucket without already knowing its UUID, i.e. an in-memory key->UUID map.
+  Raise this design question with the user before supporting other key types.
+
+## Object store (pgv/storage)
+* Protocol `ObjectStore`: put(kind, payload)->(hash, created, stored_bytes), get(hash, kind), exists(hash).
+* Local implementation: object = kind + b"\n" + payload; name = SHA-256 of exactly those bytes;
+  stored zlib level 1 at objects/ab/cdef...; write to a temp file, flush+fsync, os.replace, fsync
+  the directory; clean the temp file on any failure. get() re-hashes and checks the kind, raising
+  ObjectNotFoundError / ObjectCorruptError. Kinds: chunk, schema, manifest, commit.
+
+## Chunk format (pgv/core/chunks.py)
+`"PGC1" | n:uint32 | n x 16-byte record UUID | n x int64 key (big endian, strictly increasing) |
+n raw COPY text lines (one per row, newline terminated)`. Encoder validates ordering, uuid length,
+one line per row. Decoder validates magic, truncation, key order, line count.
+Bucket = key // width (floor division, so negative keys work). Width is chosen ONCE per table at its
+first commit and reused from the parent afterwards (so growth never re-splits):
+target bytes = max(16 KB, rows * avg_row_bytes / 8192); rows_per_chunk = target/avg;
+width = max(1, rows_per_chunk * (max_key-min_key+1) / rows).
+
+## Manifest and commit objects (pgv/core/manifest.py)
+Canonical JSON (sorted keys, no spaces). Manifest: format, schema hash, tables{name:{pk, columns,
+width, rows, digest (SHA-256 of all lines in key order), chunks:[[bucket, hash, rows]...]}},
+sequences{name:[last_value,is_called]}. Commit: format, parents[], manifest hash, message, author,
+UTC time, pg major version. A commit must be restorable from these objects alone.
+
+## Schema description and DDL (pgv/postgres/schema.py, ddl.py)
+Capture inside the same REPEATABLE READ transaction as the data, with search_path pinned to the schema.
+Use pg_get_constraintdef, pg_get_indexdef, pg_get_expr, format_type. Record enums, ALL sequences
+(owned, identity, shared, standalone: type/start/increment/min/max/cache/cycle/owned_by/identity),
+tables (columns: type, not_null, default, identity kind + sequence), constraints (p,u,x,c,f) and
+non-constraint indexes. Two-phase DDL: pre-data = schema, enums, non-identity sequences, BARE tables
+(identity columns created with their sequence options); post-data = sequence OWNED BY, p/u/x keys,
+other indexes, CHECKs, then foreign keys last. Round-trip test: capture(rebuild(capture(db))) == capture(db).
+
+## Commit protocol (pgv/core/repository.py, snapshotter.py)
+1. One read-only REPEATABLE READ transaction: schema, then each table streamed with
+   `COPY (SELECT ... ORDER BY pk) TO STDOUT`, cut at bucket boundaries (memory bounded by ONE
+   bucket), then sequences LAST (they show live values, so only ever >= captured keys).
+2. Identity: a key present in the parent's chunk for the same bucket keeps its UUID; a new key gets
+   uuid4; a missing key is a deletion. Warn (heuristic, not guarantee) when a vanished and an
+   appeared row have identical non-key columns: possible PK change. Delete+reinsert of the same
+   key is undetectable in snapshot mode (document it).
+3. Write chunks, schema, manifest, commit objects; check every referenced object exists.
+4. ONE metadata transaction: insert commit + parents and move the branch by compare-and-swap
+   (UPDATE ... WHERE commit_id = expected). Mismatch -> BranchMovedError, nothing published.
+   Identical manifest -> NothingToCommitError unless allow_empty. Record every attempt in an
+   `operations` journal (running/done/failed). Failure at any step leaves only orphan objects.
+
+## Restore (pgv/core/restorer.py)
+ONE transaction on an EMPTY target (refuse otherwise): set search_path, pre-data DDL, COPY each table
+by feeding chunk.data straight to COPY FROM (no parsing), check chunk count/key range against the
+manifest, post-data DDL (re-validates every row), setval every sequence, then VERIFY: per-table row
+count + SHA-256 of re-read lines == manifest digest; recaptured schema == stored schema; sequence
+states equal. Any failure rolls the whole thing back, leaving the target empty. Reads ONLY the objects
+of the requested commit: never opens a parent.
+
+## Metadata database (pgv/core/metadata.py), schema pgv_meta
+repositories, commits, commit_parents, refs(kind branch|tag, version, CAS), operations, schema_version
+migrations (advisory lock). commits and commit_parents are append-only via triggers. The commit OBJECTS
+in the store are the source of truth for history; only branch pointers live solely in the metadata DB.
+
+## Milestone 1 acceptance tests (all against real PostgreSQL)
+1 restore equals source (schema, every row, sequences) AND behaves the same afterwards (next serial/identity
+  values, unique expression index, FK, CHECK enforcement).
+2 unchanged commits share every chunk; a one-row change writes exactly one new chunk; appends touch only
+  the tail; surviving rows keep their record UUIDs.
+3 every historical commit restores exactly, and a recording store proves only that commit object was read;
+  a commit restores from the object store plus a brand-new empty metadata DB.
+4 interrupted commits: disk failure on the 2nd chunk write, failure right before publish, two writers
+  racing: branch never moves wrongly, retry succeeds, no temp files left.
+5 tampering: flipped byte, forged-but-well-formed chunk, missing object: verify reports it, restore
+  raises and leaves the target empty.
+6 restore refuses non-empty target; unsupported database refused and `init` leaves no repository behind;
+  commits record server major version; logs contain no passwords or row data (mask_dsn helper).
+
+## Known state when the code was lost
+Unit tests (store, chunks, manifest) and 25 schema-capture tests had passed. Snapshotter, restorer,
+repository and metadata were written but only 2 acceptance tests had run; one failed because my test
+assumed >100 chunks for a 30,000-row table and 99 were produced (test bug: relax to >50). The rest of
+the acceptance suite was never run, so expect real bugs there.
+
+## After milestone 1
+CLI (Typer: init, status, commit, log, restore, verify), then diff, branches + isolated working
+databases, then merge. Merge code from Phase 0 (pgv/identity, pgv/merge) works on in-memory Snapshots;
+it must be adapted to read chunks. Still unsolved: schema changes between commits and schema merge,
+composite/non-integer keys, unique-key clashes as readable conflicts, crash recovery/GC, cross-version
+restore.

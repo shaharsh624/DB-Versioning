@@ -1,0 +1,67 @@
+"""Connections whose text output format is fixed.
+
+PostgreSQL prints dates, intervals, floats and binary data differently
+depending on session settings (DateStyle, TimeZone, ...).  If we saved text
+produced under one setting and compared it with text produced under another,
+identical data would look different.  So every connection pgv uses is
+"pinned" to the settings below, and capture refuses to run otherwise.
+"""
+from __future__ import annotations
+
+import psycopg
+
+from pgv.errors import SessionNotPinnedError
+
+PINNED_SETTINGS: dict[str, str] = {
+    "DateStyle": "ISO, YMD",
+    "IntervalStyle": "iso_8601",
+    "extra_float_digits": "1",  # shortest text that round-trips exactly
+    "bytea_output": "hex",
+    "TimeZone": "UTC",
+    "client_encoding": "UTF8",
+    "standard_conforming_strings": "on",
+}
+
+
+def pin_session(conn: psycopg.Connection) -> None:
+    """Apply the pinned settings to an existing connection and verify them."""
+    for name, value in PINNED_SETTINGS.items():
+        conn.execute("SELECT set_config(%s, %s, false)", (name, value))
+    conn.commit()
+    ensure_pinned(conn)
+
+
+def ensure_pinned(conn: psycopg.Connection) -> None:
+    """Raise SessionNotPinnedError if any pinned setting has drifted."""
+    wrong: list[str] = []
+    for name, expected in PINNED_SETTINGS.items():
+        actual = conn.execute("SELECT current_setting(%s)", (name,)).fetchone()[0]
+        if actual.lower() != expected.lower():
+            wrong.append(f"{name}: expected {expected!r}, found {actual!r}")
+    if wrong:
+        raise SessionNotPinnedError("; ".join(wrong))
+
+
+def connect(dsn: str) -> psycopg.Connection:
+    """Open a pinned connection (non-autocommit)."""
+    conn = psycopg.connect(dsn)
+    pin_session(conn)
+    return conn
+
+
+from contextlib import contextmanager  # noqa: E402
+
+
+@contextmanager
+def consistent_read(conn: psycopg.Connection):
+    """One read-only REPEATABLE READ transaction: every query inside sees the
+    same frozen state of the database, so a commit is one consistent moment."""
+    conn.commit()  # make sure nothing is already open
+    conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    conn.read_only = True
+    try:
+        yield conn
+    finally:
+        conn.rollback()  # nothing to save; this just ends the snapshot
+        conn.isolation_level = None
+        conn.read_only = None

@@ -1,0 +1,39 @@
+"""Exceptions raised by pgv. Every data-consistency problem gets its own
+explicit error so that nothing is ever silently ignored."""
+
+
+class PgvError(Exception):
+    """Base class for all pgv errors."""
+
+
+class UnsupportedTypeError(PgvError):
+    """A table uses a column type pgv cannot yet save and restore exactly."""
+
+
+class SessionNotPinnedError(PgvError):
+    """The connection's output-format settings differ from the pinned ones,
+    so the text we would read could differ from run to run."""
+
+
+class UnsupportedConstraintError(PgvError):
+    """A table uses a key/constraint layout pgv does not handle yet
+    (no primary key, composite-key tricks, FK to non-key columns, ...)."""
+
+
+class SchemaMismatchError(PgvError):
+    """Two snapshots being compared or merged have different schemas.
+    Schema merging is not part of experiment E3."""
+
+
+class DataIntegrityError(PgvError):
+    """Data is inconsistent (dangling reference, duplicate key, restore
+    verification mismatch).  Never ignored."""
+
+
+class KeyAllocationError(PgvError):
+    """A colliding primary key needed a new value but none could be
+    allocated safely (non-integer key or no owning sequence)."""
+
+
+class CyclicDependencyError(PgvError):
+    """Tables reference each other in a cycle; load order is ambiguous."""
