@@ -112,20 +112,20 @@ def restore(store: ObjectStore, commit_hash: str, conn: psycopg.Connection) -> R
             for stmt in pre_data(schema):
                 conn.execute(stmt)
             for qname, entry in manifest.tables.items():
-                result.rows += _load_table(conn, store, schema, qname, entry)
+                result.rows += load_table(conn, store, schema, qname, entry)
             for stmt in post_data(schema):
                 conn.execute(stmt)                   # re-validates every row against every constraint
             for qname, state in manifest.sequences.items():
                 conn.execute("SELECT setval(format('%%I.%%I', %s::text, %s::text)::regclass, %s, %s)",
                              (schema.name, qname.split(".", 1)[1], state.last_value, state.is_called))
-            _verify_loaded(conn, loaded)
+            verify_loaded(conn, loaded)
     except Exception:
         conn.rollback()
         raise
     return result
 
 
-def _load_table(conn: psycopg.Connection, store: ObjectStore, schema: Schema, qname: str, entry) -> int:
+def load_table(conn: psycopg.Connection, store: ObjectStore, schema: Schema, qname: str, entry) -> int:
     table = qname.split(".", 1)[1]
     query = sql.SQL("COPY {} ({}) FROM STDIN").format(
         sql.Identifier(schema.name, table), sql.SQL(", ").join(sql.Identifier(c) for c in entry.columns))
@@ -147,7 +147,7 @@ def _load_table(conn: psycopg.Connection, store: ObjectStore, schema: Schema, qn
     return digest.rows
 
 
-def _verify_loaded(conn: psycopg.Connection, loaded: LoadedCommit) -> None:
+def verify_loaded(conn: psycopg.Connection, loaded: LoadedCommit) -> None:
     schema, manifest = loaded.schema, loaded.manifest
     for qname, entry in manifest.tables.items():
         table = qname.split(".", 1)[1]

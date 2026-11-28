@@ -36,6 +36,7 @@ from pgv.core.metadata import MetadataStore
 from pgv.core.repository import Repository
 from pgv.core.restorer import load_commit
 from pgv.core.worktrees import Workspace
+from pgv.merge.merger import MergeConflictsError, merge_into
 from pgv.errors import (
     ChunkFormatError, DataIntegrityError, ManifestFormatError, ObjectCorruptError, ObjectNotFoundError, PgvError,
 )
@@ -360,6 +361,68 @@ def checkout(target: str = typer.Argument(..., help="Branch to switch to."),
         cfgmod.save(ctx.cfg)
         made = f" (new database, restored from {_short(w.base_commit)})" if created else ""
         typer.echo(f"switched to branch {target}: database {w.database}{made}")
+    _guard(run)
+
+
+@app.command()
+def merge(source: str = typer.Argument(..., help="Branch or commit to merge into this folder's branch."),
+          message: Optional[str] = typer.Option(None, "--message", "-m", help="Merge commit message."),
+          author: Optional[str] = typer.Option(None, "--author", help="Default: your login name."),
+          prefer: Optional[str] = typer.Option(None, "--prefer",
+                                               help="Resolve ROW conflicts by taking 'ours' or 'theirs'."),
+          no_ff: bool = typer.Option(False, "--no-ff", help="Make a merge commit even when a fast-forward is possible."),
+          dry_run: bool = typer.Option(False, "--dry-run", help="Check everything, publish nothing."),
+          max_rows: int = typer.Option(DEFAULT_DIFF_ROW_LIMIT, "--max-rows",
+                                       help="Stop if more changed rows than this would be held in memory."),
+          server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Merge another branch into this folder's branch (three-way, by record identity)."""
+    def run() -> None:
+        if prefer not in (None, "ours", "theirs"):
+            raise cfgmod.ConfigError("--prefer must be 'ours' or 'theirs'")
+        ctx = Ctx(meta, server)
+        try:
+            r = merge_into(ctx.workspace(), ctx.branch, source, author=author or getpass.getuser(), message=message,
+                           prefer=prefer, no_ff=no_ff, dry_run=dry_run, limit=max_rows)
+        except MergeConflictsError as exc:
+            typer.echo(f"merge stopped: {len(exc.conflicts)} conflict(s), nothing was published:", err=True)
+            for c in exc.conflicts:
+                typer.echo(f"  - {c}", err=True)
+            if any(getattr(c, "kind", "") in ("modify/modify", "delete/modify") for c in exc.conflicts):
+                typer.echo("  row conflicts can be resolved with --prefer ours|theirs; constraint conflicts need a "
+                           "fix on one of the branches", err=True)
+            raise typer.Exit(EXIT_REFUSED)
+        if r.kind == "dry run":
+            typer.echo(f"dry run: {len(r.conflicts)} conflict(s), {len(r.remaps)} record(s) would be renumbered"
+                       + (f"; {r.note}" if r.note else ""))
+            for c in r.conflicts:
+                typer.echo(f"  - {c}")
+            if r.conflicts:
+                raise typer.Exit(EXIT_REFUSED)
+            return
+        if r.kind == "up to date":
+            typer.echo(f"already up to date: {r.note}")
+            return
+        typer.echo(f"{r.kind}: {ctx.branch} is now at {_short(r.commit)}" + (f" (merge base {_short(r.base)})" if r.base and r.kind == "merge" else ""))
+        if r.remaps:
+            typer.echo(f"{len(r.remaps)} record(s) from {source} got new numbers because theirs were taken "
+                       f"(references to them were rewritten too):")
+            by_table: dict[str, list] = {}
+            for x in r.remaps:
+                by_table.setdefault(x.table, []).append(x)
+            for table, xs in by_table.items():
+                shown = ", ".join(f"{x.theirs_key} -> {x.new_key}" for x in xs[:5])
+                more = f", ... ({len(xs) - 5} more)" if len(xs) > 5 else ""
+                typer.echo(f"  {table}: {shown}{more}")
+        typer.echo("working database updated" if r.worktree_updated else f"warning: {r.note}")
+    _guard(run)
+
+
+@app.command()
+def update(server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Bring this folder's working database up to its branch head (fast-forward only)."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        typer.echo(ctx.workspace().update(ctx.branch))
     _guard(run)
 
 
