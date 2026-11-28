@@ -34,6 +34,7 @@ from pgv.core.manifest import Commit, decode_commit, encode_commit, encode_manif
 from pgv.core.metadata import MetadataStore, RepositoryInfo
 from pgv.core.restorer import RestoreResult, load_commit, restore
 from pgv.core.snapshotter import DEFAULT_MAX_CHUNK_BYTES, SnapshotResult, TableStats, snapshot
+from pgv.core.status import StatusReport, status as compute_status
 from pgv.core.verify import VerifyReport, verify_commit
 from pgv.errors import NothingToCommitError, ObjectNotFoundError, RepositoryError
 from pgv.postgres.connection import connect, consistent_read, server_major
@@ -179,6 +180,13 @@ class Repository:
         self._finish(op, "done", f"commit={commit} tables={result.tables} rows={result.rows}")
         log.info("restored %s (%d tables, %d rows)", commit[:12], result.tables, result.rows)
         return result
+
+    def status(self, source_dsn: str, branch: str = "main") -> StatusReport:
+        """What a commit to `branch` would change right now (writes nothing)."""
+        head = self.head(branch)
+        parent = load_commit(self.store, head).manifest if head else None
+        with connect(source_dsn) as conn:
+            return compute_status(conn, self.store, self.info.schema_name, head, parent)
 
     def verify(self, ref: str) -> VerifyReport:
         return verify_commit(self.store, self.resolve(ref))

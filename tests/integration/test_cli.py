@@ -1,0 +1,157 @@
+"""The `pgv` command line and the read-only status check, against real PostgreSQL."""
+from __future__ import annotations
+
+import zlib
+
+import pytest
+from psycopg.conninfo import conninfo_to_dict
+from typer.testing import CliRunner
+
+from pgv.cli import config as cfgmod
+from pgv.cli.main import EXIT_DAMAGED, EXIT_REFUSED, app
+from pgv.core.metadata import MetadataStore
+from pgv.postgres.connection import connect
+from tests.conftest import ADMIN_DSN
+
+runner = CliRunner()
+
+
+@pytest.fixture
+def env(create_database) -> dict[str, str]:
+    source = create_database("pgv_cli_src")
+    with connect(source) as c:
+        c.execute("CREATE TABLE staff (id serial PRIMARY KEY, name text NOT NULL);"
+                  "INSERT INTO staff (name) SELECT 'person ' || i FROM generate_series(1, 500) i;")
+        c.commit()
+    return {cfgmod.ENV_SOURCE: source, cfgmod.ENV_META: create_database("pgv_cli_meta")}
+
+
+def pgv(tmp_path, env, *args: str):
+    return runner.invoke(app, ["-C", str(tmp_path), *args], env=env)
+
+
+def run_sql(dsn: str, statement: str) -> None:
+    with connect(dsn) as c:
+        c.execute(statement)
+        c.commit()
+
+
+def object_files(tmp_path) -> int:
+    return sum(1 for p in (tmp_path / ".pgv" / "store" / "objects").glob("*/*") if not p.name.startswith("."))
+
+
+def test_full_workflow(tmp_path, env, create_database):
+    r = pgv(tmp_path, env, "init", "--name", "demo")
+    assert r.exit_code == 0, r.output
+    assert "initialised repository 'demo'" in r.output
+
+    r = pgv(tmp_path, env, "status")
+    assert r.exit_code == 0 and "head none" in r.output and "new table public.staff" in r.output
+
+    r = pgv(tmp_path, env, "commit", "-m", "first", "--author", "ann")
+    assert r.exit_code == 0, r.output
+    assert "public.staff: 500 rows (+500 ~0 -0)" in r.output
+
+    r = pgv(tmp_path, env, "status")
+    assert "nothing to commit" in r.output
+
+    run_sql(env[cfgmod.ENV_SOURCE], "UPDATE staff SET name = 'x' WHERE id IN (1, 2); DELETE FROM staff WHERE id = 3;"
+                                    "INSERT INTO staff (name) VALUES ('new')")
+    r = pgv(tmp_path, env, "status")
+    assert "public.staff: +1 ~2 -1 rows" in r.output and "sequences changed: public.staff_id_seq" in r.output
+
+    r = pgv(tmp_path, env, "commit", "-m", "second\n\nwith a body", "--author", "bo")
+    assert r.exit_code == 0 and "(+1 ~2 -1)" in r.output
+
+    r = pgv(tmp_path, env, "log")
+    assert r.exit_code == 0
+    assert r.output.index("second") < r.output.index("first")          # newest first
+    assert "Author: bo" in r.output and "    with a body" in r.output and "PostgreSQL" in r.output
+
+    target = create_database("pgv_cli_target")
+    r = pgv(tmp_path, env, "restore", "main", "--target", target)
+    assert r.exit_code == 0, r.output
+    assert "1 tables, 500 rows, verified" in r.output               # 500 - 1 deleted + 1 inserted
+    with connect(target) as c:
+        assert c.execute("SELECT count(*), max(id) FROM staff").fetchone() == (500, 501)
+
+    r = pgv(tmp_path, env, "verify")
+    assert r.exit_code == 0 and r.output.startswith("ok:")
+
+
+def test_status_writes_nothing(tmp_path, env):
+    pgv(tmp_path, env, "init", "--name", "demo")
+    pgv(tmp_path, env, "commit", "-m", "first")
+    before = object_files(tmp_path)
+    run_sql(env[cfgmod.ENV_SOURCE], "UPDATE staff SET name = 'changed' WHERE id = 10")
+    assert "~1" in pgv(tmp_path, env, "status").output
+    assert object_files(tmp_path) == before
+
+
+def test_refusals_exit_with_code_1(tmp_path, env, create_database):
+    bad = create_database("pgv_cli_bad")
+    run_sql(bad, "CREATE TABLE nokey (a int); CREATE VIEW v AS SELECT 1")
+    r = pgv(tmp_path, {**env, cfgmod.ENV_SOURCE: bad}, "init", "--name", "bad")
+    assert r.exit_code == EXIT_REFUSED and "has no primary key" in r.output and "views" in r.output
+    assert not (tmp_path / ".pgv" / "config.toml").exists()
+    assert MetadataStore(env[cfgmod.ENV_META]).repository_names() == []
+
+    assert pgv(tmp_path, env, "init", "--name", "demo").exit_code == 0
+    r = pgv(tmp_path, env, "init", "--name", "again")
+    assert r.exit_code == EXIT_REFUSED and "already holds" in r.output
+
+    pgv(tmp_path, env, "commit", "-m", "first")
+    r = pgv(tmp_path, env, "commit", "-m", "again")
+    assert r.exit_code == EXIT_REFUSED and "nothing to commit" in r.output
+
+    busy = create_database("pgv_cli_busy")
+    run_sql(busy, "CREATE TABLE keep (a int)")
+    r = pgv(tmp_path, env, "restore", "main", "--target", busy)
+    assert r.exit_code == EXIT_REFUSED and "not empty" in r.output
+
+    r = pgv(tmp_path, {cfgmod.ENV_META: env[cfgmod.ENV_META]}, "commit", "-m", "no source")
+    assert r.exit_code == EXIT_REFUSED and cfgmod.ENV_SOURCE in r.output
+
+    r = pgv(tmp_path / "elsewhere", env, "log")
+    assert r.exit_code == EXIT_REFUSED and "pgv init" in r.output
+
+
+def test_damaged_objects_exit_with_code_2(tmp_path, env, create_database):
+    pgv(tmp_path, env, "init", "--name", "demo")
+    pgv(tmp_path, env, "commit", "-m", "first")
+    victim = next(p for p in (tmp_path / ".pgv" / "store" / "objects").glob("*/*")
+                  if zlib.decompress(p.read_bytes()).startswith(b"chunk\n"))
+    raw = bytearray(victim.read_bytes())
+    raw[len(raw) // 2] ^= 1
+    victim.write_bytes(bytes(raw))
+    r = pgv(tmp_path, env, "verify")
+    assert r.exit_code == EXIT_DAMAGED and "problem" in r.output
+    r = pgv(tmp_path, env, "restore", "main", "--target", create_database("pgv_cli_t2"))
+    assert r.exit_code == EXIT_DAMAGED
+
+
+def test_passwords_are_never_written_or_printed(tmp_path, env, create_database):
+    password = conninfo_to_dict(ADMIN_DSN).get("password")
+    assert password, "the test server DSN is expected to carry a password"
+    r = pgv(tmp_path, env, "init", "--name", "demo")
+    config_text = (tmp_path / ".pgv" / "config.toml").read_text(encoding="utf-8")
+    assert "password=" not in config_text and "dsn" not in config_text      # neither DSN was saved
+    assert "was not saved" in r.output and f"password={password}" not in r.output and "***" in r.output
+    out = pgv(tmp_path, env, "commit", "-m", "x").output
+    out += pgv(tmp_path, env, "restore", "main", "--target", create_database("pgv_cli_t3")).output
+    assert f":{password}@" not in out and f"password={password}" not in out
+
+
+def test_password_free_dsns_are_remembered(tmp_path):
+    cfg = cfgmod.Config(tmp_path, "demo", "public", "objects", "host=db dbname=app user=me", None)
+    cfgmod.save(cfg)
+    assert cfgmod.load(tmp_path).source_dsn == "host=db dbname=app user=me"
+    with pytest.raises(cfgmod.ConfigError, match="password"):
+        cfgmod.save(cfgmod.Config(tmp_path, "demo", "public", "objects", "host=db password=s3cret", None))
+    assert "s3cret" not in (tmp_path / ".pgv" / "config.toml").read_text(encoding="utf-8")
+
+
+def test_odd_names_survive_the_config_file(tmp_path):
+    cfgmod.save(cfgmod.Config(tmp_path, 'my "repo" \\ é', "App Schema", "C:\\data\\objects"))
+    back = cfgmod.load(tmp_path)
+    assert (back.name, back.schema, back.store) == ('my "repo" \\ é', "App Schema", "C:\\data\\objects")

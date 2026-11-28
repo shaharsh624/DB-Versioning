@@ -9,6 +9,9 @@ description = "Git-like version control for PostgreSQL schema and data"
 requires-python = ">=3.11"
 dependencies = ["psycopg[binary]>=3.2", "typer>=0.12"]
 
+[project.scripts]
+pgv = "pgv.cli.main:app"
+
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
