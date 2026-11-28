@@ -1,10 +1,12 @@
 # Phase 1 specification (milestone 1: commit, restore, verify)
 
-STATUS: designed and partly written in an earlier session, but that code was LOST
-(sandbox reset before it was saved). Only Phase 0 code is in this repo. Rebuild
-Phase 1 from this spec, test-first, against a real PostgreSQL. Decisions 1,3,4,6-18
-in docs/decisions.md are APPROVED by the user, including changes 13, 14, 15 (key
-ranges, raw COPY lines, constraints after load) and the chunk-size rule (10).
+STATUS (2026-11-28): REBUILT from this spec on branch `phase-1` (steps A-D). All six milestone 1
+acceptance tests pass (tests/integration/test_milestone1_acceptance.py), judged by an oracle independent
+of pgv's own code (tests/integration/oracle.py). Full suite: 277 tests; 48 planted bugs all caught
+(scripts/mutation_check.py). Awaiting the user's review before the CLI and merge integration; `phase-1`
+is not merged into `main` yet. Decisions 1,3,4,6-18 in docs/decisions.md are APPROVED by the user,
+including changes 13, 14, 15 (key ranges, raw COPY lines, constraints after load) and the chunk-size
+rule (10). Clarifications made while rebuilding are listed at the end of this file.
 
 ## Scope of milestone 1
 * Schema `public` only (configurable name), single-column INTEGER primary keys only.
@@ -91,11 +93,24 @@ in the store are the source of truth for history; only branch pointers live sole
 6 restore refuses non-empty target; unsupported database refused and `init` leaves no repository behind;
   commits record server major version; logs contain no passwords or row data (mask_dsn helper).
 
-## Known state when the code was lost
-Unit tests (store, chunks, manifest) and 25 schema-capture tests had passed. Snapshotter, restorer,
-repository and metadata were written but only 2 acceptance tests had run; one failed because my test
-assumed >100 chunks for a 30,000-row table and 99 were produced (test bug: relax to >50). The rest of
-the acceptance suite was never run, so expect real bugs there.
+## History
+The first implementation was lost in a sandbox reset; only this spec survived. The lesson from it
+(a test that assumed a number of chunks) is followed in the rebuild: tests assert behaviour, such as
+"only touched chunks are rewritten", never a chunk count.
+
+## Where the code is (rebuild)
+| Spec part | Code | Tests |
+|---|---|---|
+| Object store | pgv/storage/object_store.py, local.py | tests/unit/test_object_store.py |
+| Chunk format, buckets, width | pgv/core/chunks.py | tests/unit/test_chunks.py, integration/test_chunks_postgres.py |
+| Manifest, commit, canonical JSON | pgv/core/manifest.py, canonical.py | tests/unit/test_manifest.py |
+| Schema capture, refusals | pgv/postgres/schema.py | integration/test_schema_capture.py, unit/test_schema_model.py |
+| Two-phase DDL | pgv/postgres/ddl.py | integration/test_schema_capture.py |
+| Snapshotter | pgv/core/snapshotter.py | integration/test_snapshot_restore.py |
+| Restorer, offline verify | pgv/core/restorer.py, verify.py | integration/test_snapshot_restore.py |
+| Metadata DB | pgv/core/metadata.py | integration/test_repository.py |
+| Commit protocol | pgv/core/repository.py | integration/test_repository.py |
+| Acceptance 1-6 | (all of the above) | integration/test_milestone1_acceptance.py |
 
 ## After milestone 1
 CLI (Typer: init, status, commit, log, restore, verify), then diff, branches + isolated working
@@ -103,3 +118,36 @@ databases, then merge. Merge code from Phase 0 (pgv/identity, pgv/merge) works o
 it must be adapted to read chunks. Still unsolved: schema changes between commits and schema merge,
 composite/non-integer keys, unique-key clashes as readable conflicts, crash recovery/GC, cross-version
 restore.
+
+## Clarifications made while rebuilding (step A)
+* Empty table: its key-range width is `null` in the manifest until the first commit in which it
+  has rows; the width is chosen then and kept forever. (Choosing it from zero rows would freeze
+  a meaningless width.)
+* `put()` of an object that already exists re-reads and re-hashes the stored copy; a damaged copy
+  is rewritten instead of silently reused by the new commit. Cost: one read of each unchanged
+  chunk per commit (SHA-256 runs at ~1.8 GB/s, E2).
+* Windows cannot fsync a folder, so the last rename before a power cut can be lost there. That
+  loses an object, never publishes a broken one: the commit protocol checks every referenced
+  object exists before publishing, and verify/restore detect a missing one.
+* Git branches: `main`, one branch per phase (`phase-1`), feature branches `phase-1-<feature>`.
+* Known limit of fixed widths (not a change, a caveat): the width is fixed at first commit, so a
+  table that later grows ~1000x makes ~1000x more chunks (manifest grows by one entry per chunk),
+  and keys that later fill a sparse range make chunks bigger. A rare, explicit "re-chunk" (rewrites
+  that table once) can be added in Phase 4 if measurements show it is needed.
+
+## Clarifications made while rebuilding (step C)
+* Chunk size limit: one key range may hold at most 64 MB (configurable, `max_chunk_bytes`);
+  beyond that the commit fails with ChunkTooLargeError instead of letting memory grow.
+* First commit of a table runs one extra scan (`count`, `min`, `max`, approximate text size) to
+  choose its key-range width. Later commits reuse the width and do not need it.
+* Schema changes between commits are ALLOWED for commit/restore: every commit stores its complete
+  schema, and identity follows the primary-key value (a table keeps its record UUIDs if its key
+  column keeps its name; a renamed table or key column starts with new identities). Diffing and
+  merging schema changes remain unsolved (Phase 2/3).
+* Operations journal stores only ids, counts and the error CLASS (plus SQLSTATE), never error
+  messages: PostgreSQL messages can quote row values ("Key (email)=(...) already exists").
+* Restore verifies after loading by re-reading every table, re-capturing the schema and comparing
+  sequence states, all inside the same transaction; any mismatch rolls everything back. A commit
+  from another PostgreSQL major version is attempted with a warning: this verification is the guard.
+* `TRUNCATE pgv_meta.commits` is blocked twice: by its own trigger and because the foreign key
+  forces it to cascade into commit_parents, whose trigger also refuses.

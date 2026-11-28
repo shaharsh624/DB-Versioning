@@ -8,7 +8,10 @@ identical data would look different.  So every connection pgv uses is
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import psycopg
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from pgv.errors import SessionNotPinnedError
 
@@ -49,7 +52,21 @@ def connect(dsn: str) -> psycopg.Connection:
     return conn
 
 
-from contextlib import contextmanager  # noqa: E402
+def mask_dsn(dsn: str) -> str:
+    """A connection string safe to print or log: the password is replaced.
+    Works for both URL form (postgresql://u:pw@h/db) and key=value form."""
+    try:
+        params = conninfo_to_dict(dsn)
+    except psycopg.ProgrammingError:
+        return "<unparseable connection string>"
+    if "password" in params:
+        params["password"] = "***"
+    return make_conninfo(**{k: v for k, v in params.items() if v is not None})
+
+
+def server_major(conn: psycopg.Connection) -> int:
+    """PostgreSQL major version of the server, e.g. 16 for 16.14."""
+    return conn.info.server_version // 10000
 
 
 @contextmanager

@@ -1,0 +1,229 @@
+r"""Mutation check: plant one known bug at a time, run the test that is meant to
+catch it, and expect that test to FAIL.  The file is always restored.
+
+A test that still passes with the bug planted is not protecting anything.
+
+    .venv\Scripts\python.exe scripts/mutation_check.py
+"""
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
+PY = str(ROOT / ".venv" / "Scripts" / "python.exe")
+
+MUTANTS = [
+    ("no hash check on read", "pgv/storage/local.py",
+     "if object_hash_of_framed(obj) != hash:", "if False:",
+     "tests/unit/test_object_store.py::test_forged_but_well_formed_object_is_detected"),
+    ("temp file not cleaned up", "pgv/storage/local.py",
+     "                tmp.unlink()", "                pass",
+     "tests/unit/test_object_store.py::test_failed_write_leaves_no_object_and_no_temp_file"),
+    ("existing object trusted blindly", "pgv/storage/local.py",
+     "                self.get(h, kind)\n", "",
+     "tests/unit/test_object_store.py::test_put_repairs_a_damaged_existing_object"),
+    ("kind not checked on read", "pgv/storage/local.py",
+     "if actual_kind != kind.value:", "if False:",
+     "tests/unit/test_object_store.py::test_wrong_kind_is_refused"),
+    ("truncating bucket division", "pgv/core/chunks.py",
+     "return key // width", "return int(key / width)",
+     "tests/unit/test_chunks.py::test_bucket_of_uses_floor_division"),
+    ("duplicate keys allowed", "pgv/core/chunks.py",
+     "if prev is not None and k <= prev:", "if prev is not None and k < prev:",
+     "tests/unit/test_chunks.py::test_encoder_refuses_malformed_chunks"),
+    ("line count not checked", "pgv/core/chunks.py",
+     "if newlines != n or not data.endswith(b\"\\n\"):", "if not data.endswith(b\"\\n\"):",
+     "tests/unit/test_chunks.py::test_decoder_refuses_row_count_mismatch"),
+    ("splitlines on any line break", "pgv/core/chunks.py",
+     "return [p + b\"\\n\" for p in self.data.split(b\"\\n\")[:-1]]", "return self.data.splitlines(keepends=True)",
+     "tests/unit/test_chunks.py::test_lines_split_only_on_newline"),
+    ("gaps ignored in width", "pgv/core/chunks.py",
+     "return max(1, rows_per_chunk * span // rows)", "return max(1, rows_per_chunk)",
+     "tests/unit/test_chunks.py::test_width_widens_for_sparse_keys"),
+    ("non-canonical bytes accepted", "pgv/core/canonical.py",
+     "if canonical_json(value) != blob:", "if False:",
+     "tests/unit/test_manifest.py::test_non_canonical_or_invalid_json_is_refused"),
+    ("commit time not normalised to UTC", "pgv/core/manifest.py",
+     "c.time.astimezone(timezone.utc).strftime", "c.time.strftime",
+     "tests/unit/test_manifest.py::test_commit_round_trip_and_utc_normalisation"),
+    ("chunk rows not summed", "pgv/core/manifest.py",
+     "if sum(c.rows for c in self.chunks) != self.rows:", "if False:",
+     "tests/unit/test_manifest.py::test_table_entry_validation"),
+    # --- step B: schema capture and DDL ---
+    ("search_path not pinned", "pgv/postgres/schema.py",
+     "    pin_search_path(conn, schema)\n    problems", "    problems",
+     "tests/integration/test_schema_capture.py::test_capture_does_not_depend_on_session_search_path"),
+    ("quoted schema names compared unquoted", "pgv/postgres/schema.py",
+     "NOT IN ('pg_catalog', quote_ident(%(schema)s))", "NOT IN ('pg_catalog', %(schema)s)",
+     "tests/integration/test_schema_capture.py::test_non_public_schema_round_trip"),
+    ("enum labels in alphabetical order", "pgv/postgres/schema.py",
+     "ORDER BY e.enumsortorder", "ORDER BY e.enumlabel",
+     "tests/integration/test_schema_capture.py::test_capture_contents"),
+    # a dropped column has type 0, so the inner JOIN on pg_type also hides it: remove both guards
+    ("dropped columns captured", "pgv/postgres/schema.py",
+     ["AND NOT a.attisdropped ORDER BY a.attnum", "        JOIN pg_type t ON t.oid = a.atttypid\n        LEFT JOIN pg_type et"],
+     ["ORDER BY a.attnum", "        LEFT JOIN pg_type t ON t.oid = a.atttypid\n        LEFT JOIN pg_type et"],
+     "tests/integration/test_schema_capture.py::test_capture_contents"),
+    ("constraint indexes created twice", "pgv/postgres/schema.py",
+     "        if owned_by_constraint:\n            continue", "        pass",
+     "tests/integration/test_schema_capture.py::test_capture_contents"),
+    ("generated columns accepted", "pgv/postgres/schema.py",
+     "        if generated:", "        if False:",
+     "tests/integration/test_schema_capture.py::test_unsupported_objects_are_refused"),
+    ("NOT VALID constraints accepted", "pgv/postgres/schema.py",
+     "        if not validated:", "        if False:",
+     "tests/integration/test_schema_capture.py::test_unsupported_objects_are_refused"),
+    ("only the first problem reported", "pgv/postgres/schema.py",
+     "    _check_other_objects(conn, ns, problems, warnings)\n",
+     "    if problems: raise UnsupportedSchemaError(schema, problems)\n"
+     "    _check_other_objects(conn, ns, problems, warnings)\n",
+     "tests/integration/test_schema_capture.py::test_every_problem_is_reported_at_once"),
+    ("CHECK constraints not restored", "pgv/postgres/ddl.py",
+     '            if c.kind == "c":', "            if False:",
+     "tests/integration/test_schema_capture.py::test_round_trip_through_ddl_is_exact"),
+    ("identity options dropped", "pgv/postgres/ddl.py",
+     ') + _sequence_options(seq, with_type=False) + sql.SQL(")")', ') + sql.SQL(")")',
+     "tests/integration/test_schema_capture.py::test_round_trip_through_ddl_is_exact"),
+    ("sequence ownership not restored", "pgv/postgres/ddl.py",
+     "        if seq.owned_by and not seq.identity:", "        if False:",
+     "tests/integration/test_schema_capture.py::test_round_trip_through_ddl_is_exact"),
+    ("foreign keys added before keys", "pgv/postgres/ddl.py",
+     ["    for t in tables:                                  # 1. primary keys, unique, exclusion",
+      '            if c.kind == "f":\n                out.append(add(t.name, c.name, c.definition))\n    return out'],
+     ["    for t in tables:\n"
+      "        out.extend(add(t.name, c.name, c.definition) for c in t.constraints if c.kind == 'f')\n"
+      "    for t in tables:",
+      "            pass\n    return out"],
+     "tests/integration/test_schema_capture.py::test_round_trip_through_ddl_is_exact"),
+    # --- step C: snapshotter, restorer, verify ---
+    ("capture not one consistent snapshot", "pgv/core/snapshotter.py",
+     "    with consistent_read(conn):", "    with conn.transaction():",
+     "tests/integration/test_snapshot_restore.py::test_capture_is_one_consistent_moment"),
+    ("identities not carried over", "pgv/core/snapshotter.py",
+     "            u = old_ids.get(k)", "            u = None",
+     "tests/integration/test_snapshot_restore.py::test_one_row_change_rewrites_exactly_one_chunk_and_keeps_identities"),
+    ("rows not read in key order", "pgv/core/snapshotter.py",
+     '"COPY (SELECT {cols} FROM {t} ORDER BY {pk}) TO STDOUT"', '"COPY (SELECT {cols} FROM {t}) TO STDOUT"',
+     "tests/integration/test_snapshot_restore.py::test_one_row_change_rewrites_exactly_one_chunk_and_keeps_identities"),
+    ("width re-chosen every commit", "pgv/core/snapshotter.py",
+     "    width = prev.width if same_table and prev.width else None",
+     "    width = None",
+     "tests/integration/test_snapshot_restore.py::test_empty_table_gets_its_width_when_rows_first_appear"),
+    ("whole-bucket deletions not seen", "pgv/core/snapshotter.py",
+     "        if b not in seen_buckets:", "        if False:",
+     "tests/integration/test_snapshot_restore.py::test_deletes_including_a_whole_bucket"),
+    ("no chunk size limit", "pgv/core/snapshotter.py",
+     "                if size > max_chunk_bytes:", "                if False:",
+     "tests/integration/test_snapshot_restore.py::test_chunk_size_limit_is_enforced"),
+    ("restore over a non-empty target", "pgv/core/restorer.py",
+     "            assert_empty(conn)\n", "",
+     "tests/integration/test_snapshot_restore.py::test_restore_refuses_a_non_empty_target"),
+    ("sequences not restored", "pgv/core/restorer.py",
+     '                conn.execute("SELECT setval(', '                if False: conn.execute("SELECT setval(',
+     "tests/integration/test_snapshot_restore.py::test_restore_reproduces_source_exactly"),
+    ("chunk key range not checked on restore", "pgv/core/restorer.py",
+     "            if chunk.keys[0] < lo or chunk.keys[-1] > hi:", "            if False:",
+     "tests/integration/test_snapshot_restore.py::test_restore_checks_key_ranges_against_the_manifest"),
+    ("fingerprint not checked while loading", "pgv/core/restorer.py",
+     "    if digest.rows != entry.rows or digest.hexdigest() != entry.digest:\n        raise DataIntegrityError(f\"{qname}: stored",
+     "    if False:\n        raise DataIntegrityError(f\"{qname}: stored",
+     "tests/integration/test_snapshot_restore.py::test_restore_checks_the_fingerprint_before_loading_constraints"),
+    ("verify ignores key block", "pgv/core/verify.py",
+     "                if printed != key:", "                if False:",
+     "tests/integration/test_snapshot_restore.py::test_verify_reports_key_block_that_disagrees_with_lines"),
+    # --- step C: metadata database and commit protocol ---
+    ("branch moved without compare-and-swap", "pgv/core/metadata.py",
+     "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s AND commit_id = %s\",\n"
+     "                                (commit_id, repo, branch, expected))",
+     "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s\",\n"
+     "                                (commit_id, repo, branch))",
+     "tests/integration/test_repository.py::test_two_writers_racing_for_the_same_branch"),
+    ("first commit overwrites a racing first commit", "pgv/core/metadata.py",
+     "VALUES (%s, 'branch', %s, %s) ON CONFLICT DO NOTHING\"",
+     "VALUES (%s, 'branch', %s, %s) ON CONFLICT (repository_id, kind, name) DO UPDATE SET commit_id = EXCLUDED.commit_id\"",
+     "tests/integration/test_repository.py::test_two_writers_racing_for_the_same_branch"),
+    # TRUNCATE commits must cascade to commit_parents (foreign key), whose trigger also refuses: remove both
+    ("TRUNCATE of history allowed", "pgv/core/metadata.py",
+     ["CREATE TRIGGER commits_no_truncate BEFORE TRUNCATE ON pgv_meta.commits\n"
+      "    FOR EACH STATEMENT EXECUTE FUNCTION pgv_meta.refuse_change();",
+      "CREATE TRIGGER commit_parents_no_truncate BEFORE TRUNCATE ON pgv_meta.commit_parents\n"
+      "    FOR EACH STATEMENT EXECUTE FUNCTION pgv_meta.refuse_change();"], ["", ""],
+     "tests/integration/test_repository.py::test_commit_history_is_append_only"),
+    ("published although an object is missing", "pgv/core/repository.py",
+     "        if missing:", "        if False:",
+     "tests/integration/test_repository.py::test_commit_is_not_published_if_an_object_is_missing"),
+    ("unchanged database committed anyway", "pgv/core/repository.py",
+     "manifest_blob == encode_manifest(parent_manifest) and not allow_empty:",
+     "manifest_blob == encode_manifest(parent_manifest) and False:",
+     "tests/integration/test_repository.py::test_nothing_to_commit"),
+    ("init creates the repository before checking", "pgv/core/repository.py",
+     "            warnings = capture_schema(conn, schema).warnings     # raises UnsupportedSchemaError",
+     "            warnings = []",
+     "tests/integration/test_repository.py::test_init_refuses_unsupported_database_and_leaves_nothing_behind"),
+    ("failed commit not journaled", "pgv/core/repository.py",
+     "        except BaseException as exc:\n            self._finish(op, \"failed\", error=safe_error(exc))\n            raise\n"
+     "        self._finish(op, \"done\", f\"branch=",
+     "        except BaseException as exc:\n            raise\n        self._finish(op, \"done\", f\"branch=",
+     "tests/integration/test_repository.py::test_failure_right_before_publish_moves_nothing"),
+    ("journal records error messages", "pgv/core/repository.py",
+     '    return f"{name} [{sqlstate}]" if sqlstate else name', '    return f"{name}: {exc}"',
+     "tests/integration/test_repository.py::test_safe_error_never_includes_the_message"),
+    # --- step D: acceptance tests judged by the independent oracle ---
+    # Each mutant ALSO disables pgv's own post-restore check for the same thing, to prove the
+    # acceptance tests catch the bug on their own, not only through pgv's self-verification.
+    ("sequences not restored, self-check off", "pgv/core/restorer.py",
+     ['                conn.execute("SELECT setval(', "    for qname, want in manifest.sequences.items():"],
+     ['                if False: conn.execute("SELECT setval(', "    for qname, want in {}.items():"],
+     "tests/integration/test_milestone1_acceptance.py::test_1_restore_equals_source_and_behaves_the_same"),
+    ("indexes not restored, self-check off", "pgv/core/restorer.py",
+     ["            for stmt in post_data(schema):\n                conn.execute(stmt)",
+      "    if encode_schema(capture_schema(conn, schema.name).schema) != loaded.schema_blob:"],
+     # index statements are plain sql.SQL (verbatim pg_get_indexdef text); all others are sql.Composed
+     ["            for stmt in post_data(schema):\n                if not isinstance(stmt, sql.SQL): conn.execute(stmt)",
+      "    if False:"],
+     "tests/integration/test_milestone1_acceptance.py::test_1_restore_equals_source_and_behaves_the_same"),
+    ("data not verified and a chunk skipped", "pgv/core/restorer.py",
+     ["            copy.write(chunk.data)", "    if digest.rows != entry.rows or digest.hexdigest() != entry.digest:\n"
+      "        raise DataIntegrityError(f\"{qname}: stored",
+      "        if digest.rows != entry.rows or digest.hexdigest() != entry.digest:\n"
+      "            raise DataIntegrityError(f\"{qname}: data read back"],
+     # only from invoice: no foreign key points at it, so PostgreSQL's own re-check cannot notice
+     ["            copy.write(chunk.data) if (ref.bucket % 7 or 'invoice' not in qname) else None",
+      "    if False:\n        raise DataIntegrityError(f\"{qname}: stored",
+      "        if False:\n            raise DataIntegrityError(f\"{qname}: data read back"],
+     "tests/integration/test_milestone1_acceptance.py::test_3_every_historical_commit_restores_exactly_from_its_own_objects"),
+    ("identities reassigned every commit", "pgv/core/snapshotter.py",
+     "            u = old_ids.get(k)", "            u = None",
+     "tests/integration/test_milestone1_acceptance.py::test_2_storage_is_shared_and_only_touched_chunks_are_written"),
+    ("racing writers both win", "pgv/core/metadata.py",
+     "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s AND commit_id = %s\",\n"
+     "                                (commit_id, repo, branch, expected))",
+     "\"WHERE repository_id = %s AND kind = 'branch' AND name = %s\",\n"
+     "                                (commit_id, repo, branch))",
+     "tests/integration/test_milestone1_acceptance.py::test_4c_two_writers_really_racing"),
+]
+
+failed = 0
+for name, rel, old, new, test in MUTANTS:
+    path = ROOT / rel
+    original = path.read_bytes()
+    text = original.decode("utf-8")
+    olds, news = ([old], [new]) if isinstance(old, str) else (old, new)   # a mutant may need several edits
+    bad = [o for o in olds if text.count(o) != 1]
+    if bad:
+        print(f"SETUP ERROR  {name}: pattern found {text.count(bad[0])} times")
+        failed += 1
+        continue
+    for o, n in zip(olds, news):
+        text = text.replace(o, n)
+    path.write_bytes(text.encode("utf-8"))
+    try:
+        r = subprocess.run([PY, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", test],
+                           cwd=ROOT, capture_output=True, text=True)
+    finally:
+        path.write_bytes(original)
+    caught = r.returncode == 1
+    failed += not caught
+    print(f"{'caught ' if caught else 'MISSED '}  {name}  (exit {r.returncode})")
+print("all mutants caught" if not failed else f"{failed} mutant(s) NOT caught")
+sys.exit(1 if failed else 0)
