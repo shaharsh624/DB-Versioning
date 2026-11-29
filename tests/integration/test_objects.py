@@ -26,6 +26,7 @@ CREATE TABLE product (id serial PRIMARY KEY, name text NOT NULL, price numeric(1
                       gross numeric(10,2) DEFAULT 0 CHECK (gross >= 0), owner text DEFAULT current_user,
                       CHECK (with_tax(price) >= price));
 CREATE TABLE audit (id serial PRIMARY KEY, product_id int, action text);
+CREATE FUNCTION product_count() RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT count(*) FROM product $$;
 CREATE FUNCTION fill_gross() RETURNS trigger LANGUAGE plpgsql AS
   $$ BEGIN NEW.gross := with_tax(NEW.price); RETURN NEW; END $$;
 CREATE FUNCTION log_insert() RETURNS trigger LANGUAGE plpgsql AS
@@ -59,7 +60,7 @@ COMMENT ON INDEX totals_n IS 'one row';
 """
 
 PROBES = [
-    "SELECT with_tax(10), half(4), cheap_count()",
+    "SELECT with_tax(10), half(4), cheap_count(), product_count()",
     "SELECT name FROM cheap_named ORDER BY 1",
     "SELECT n, g FROM totals",
     "SELECT relname, relispopulated FROM pg_class WHERE relkind = 'm' ORDER BY 1",

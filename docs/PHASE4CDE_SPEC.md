@@ -116,6 +116,34 @@ Still refused: composite types, extension types (hstore, PostGIS), large objects
 * Still not versioned: extensions, roles, GRANTs (they depend on roles that may not exist where you
   restore). Event triggers and foreign tables remain refused.
 
+*As built (4c objects), within decision 49:*
+* **One generic model** (`pgv/postgres/objects.py`): every object is (kind, name, phase, create SQL,
+  drop SQL, dependencies). Diff, merge and working-database resets need no code per kind.
+* **Phases:** functions before domains and tables, with `check_function_bodies = off` like pg_dump
+  (a body may name a table created later); functions taking a domain go after the domains; views,
+  materialized views (created empty) and SQL-standard `BEGIN ATOMIC` functions after the tables,
+  because PostgreSQL parses their bodies at creation; after the data: matview refresh, matview
+  indexes, row-level security, policies, triggers, comments.
+* **The order is recomputed from the dependencies** whenever SQL is generated, because a merged
+  schema mixes both sides' objects.
+* **A `BEGIN ATOMIC` function used by a table default, CHECK, index or domain is refused:** it would
+  need to exist before the table and after it at once. Writing it with a quoted body (`AS $$ ... $$`)
+  works.
+* **`row_security = off` is pinned:** if a policy applies to pgv's role (FORCE ROW LEVEL SECURITY),
+  PostgreSQL raises an error instead of silently hiding rows, and the commit is refused with a clear
+  message. Without this, a commit could quietly miss rows.
+* **Reload of a working database:** triggers, policies and RLS are taken off before TRUNCATE + COPY and
+  put back after (comments too, since dropping a trigger drops its comment), and matviews are
+  refreshed. Triggers never fire on reloaded or restored rows.
+* **Merge:** each object is merged whole; an object whose dependency the other side removed is a
+  conflict ("depends on function shout(), which the merge removes").
+* **Comments** on the `public` schema itself are not versioned (every PostgreSQL has one built in, so
+  every repository would suddenly change). Triggers' and policies' comments are included through
+  their table.
+* **Honest limit:** dependencies inside a quoted function body are invisible to PostgreSQL, so a body
+  that uses another schema, or a dropped table, is not detected before it runs.
+* Policies naming roles are warned about: the roles must exist where the commit is restored.
+
 ## 2. 4d Exact identity tracking, opt-in (decision 50)
 
 Snapshot comparison cannot see two things (context section 4): a row deleted and re-inserted with

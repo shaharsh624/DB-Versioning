@@ -131,7 +131,9 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
             conflicts.append(SchemaConflict("table", name, how))
         elif result is not None:
             tables[name] = result
-    for o in objects.values():               # something it needs was removed by the other side
+    # something an object needs was removed by the other side (only checked once everything
+    # else merged: an object left out because IT conflicts is not "removed")
+    for o in (objects.values() if not conflicts else ()):
         for d in o.depends:
             kind, _, name = d.partition(":")
             if (name not in tables) if kind == "table" else (d not in objects):

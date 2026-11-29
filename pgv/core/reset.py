@@ -86,6 +86,10 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 for o in late:
                     for stmt in o.create:
                         conn.execute(stmt)
+                for o in ordered(schema.objects, "after data"):  # dropping a trigger/policy dropped its comment
+                    if o.kind == "comment":
+                        for stmt in o.create:
+                            conn.execute(stmt)
             else:
                 mode = "rebuild"
                 for o in reversed(ordered(current.objects, "after tables")):   # views first, then their bases
