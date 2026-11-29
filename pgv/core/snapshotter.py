@@ -237,6 +237,10 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
                     stats.updated += 1
                 uuids.append(own)
                 continue
+            if hints is not None and k in hints and hints[k] != u:
+                # the merge decided this key belongs to a DIFFERENT record than the parent's (prefer
+                # theirs replaced ours' row, or the merge deleted ours' record and theirs reuses the key)
+                u = None
             if u is None:
                 if hints is None:
                     u = new_uuid()

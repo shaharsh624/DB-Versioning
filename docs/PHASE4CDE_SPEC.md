@@ -46,6 +46,20 @@ conflict if it differs. For other keys, the same key inserted independently on b
 conflict ("the same key was created on both branches"), which `--prefer` can settle. pgv cannot invent
 a new natural key.
 
+*As built (step K5), within decision 46:*
+* The same natural key created on both branches with **identical** content is agreement, not a
+  conflict: the merge keeps ours' record (and its identity).
+* Foreign keys may have several columns (they must reference the target's full primary key, in key
+  order). A composite key may itself contain a foreign key, e.g. `(staff_id, day)`; if the merge
+  renumbers that staff record, the key follows the new number, and so does every row pointing at it.
+* A foreign-key column may be part of the key only for non-integer keys (an integer key that is also a
+  foreign key could be renumbered twice); that case stays refused, as in Phase 3.
+* When the merge decides that a key belongs to a different record than ours' (`--prefer theirs` on a
+  collision), the capture of the merge result now follows the merge's decision instead of reusing ours'
+  identity for that key. The merger's identity check after capture enforces this for every merged row.
+* Anything the plan cannot see (for example a key that moves onto another key that also moves) is
+  still caught by the scratch database's duplicate-key check before anything is published.
+
 **Tables without any primary key stay refused (decision 47).** A later option: an explicit key taken
 from a UNIQUE constraint over NOT NULL columns, chosen by you per table. Not part of this phase.
 

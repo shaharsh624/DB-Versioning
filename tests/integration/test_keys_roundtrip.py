@@ -1,16 +1,20 @@
 """UUID, text and composite primary keys through commit, restore, verify and diff (Phase 4c)."""
 from __future__ import annotations
 
+import dataclasses
 import uuid
 
 import pytest
 
+from pgv.core.chunks import Chunk, decode_chunk, encode_chunk
 from pgv.core.diff import commit_side, diff
+from pgv.core.manifest import ChunkRef
 from pgv.core.manifest import encode_manifest
 from pgv.core.restorer import restore
 from pgv.core.verify import verify_commit
 from pgv.postgres.connection import connect
 from pgv.storage.local import LocalObjectStore
+from pgv.storage.object_store import ObjectKind
 from tests.integration.oracle import full_state
 from tests.integration.test_snapshot_restore import identities, publish, run, take
 
@@ -108,3 +112,16 @@ def test_time_ordered_uuid_appends_touch_only_the_last_chunks(create_database, s
     assert changed and all(b >= max(old) for b in changed) and changed[-1] == max(new)
     assert all(new[b] == h for b, h in old.items() if b < max(old))            # everything earlier untouched
     assert len(new) > 10
+
+
+def test_verify_refuses_a_uuid_key_filed_under_another_identity(db, store):
+    r1 = take(db, store)
+    e = r1.manifest.tables["public.account"]
+    first = decode_chunk(store.get(e.chunks[0].hash, ObjectKind.CHUNK))
+    forged = Chunk((uuid.uuid4(),) + first.uuids[1:], first.keys, first.data)      # same rows, wrong identity
+    h = store.put(ObjectKind.CHUNK, encode_chunk(forged)).hash
+    chunks = (ChunkRef(e.chunks[0].bucket, h, e.chunks[0].rows),) + e.chunks[1:]
+    bad = dataclasses.replace(r1.manifest, tables={**r1.manifest.tables,
+                                                   "public.account": dataclasses.replace(e, chunks=chunks)})
+    assert verify_commit(store, publish(store, r1)).ok
+    assert not verify_commit(store, publish(store, bad)).ok
