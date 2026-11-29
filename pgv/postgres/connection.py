@@ -24,6 +24,9 @@ PINNED_SETTINGS: dict[str, str] = {
     "client_encoding": "UTF8",
     "standard_conforming_strings": "on",
     "lc_monetary": "C",         # money prints its currency format from this locale (decision 48)
+    # A row-level security policy must never silently HIDE rows from pgv: with this setting,
+    # PostgreSQL raises an error instead of filtering (decision 49).
+    "row_security": "off",
 }
 
 

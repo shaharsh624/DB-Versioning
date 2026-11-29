@@ -198,13 +198,18 @@ def test_missing_schema(create_database):
 
 REFUSED = [
     ("CREATE TABLE t (a int)", "has no primary key"),
-    ("CREATE TABLE t (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM t", "views are not supported"),
-    ("CREATE TABLE t (id int PRIMARY KEY); CREATE MATERIALIZED VIEW v AS SELECT * FROM t", "materialized view"),
-    ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "function f()"),
-    ("CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1'", "procedure p()"),
+    ("CREATE AGGREGATE agg(int) (sfunc = int4pl, stype = int)", "aggregate agg(integer)"),
+    ("CREATE TABLE t (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM t; ALTER VIEW v ALTER id SET DEFAULT 1",
+     "column defaults on a view"),
+    ("CREATE FUNCTION one() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;"
+     "CREATE TABLE t (id int PRIMARY KEY DEFAULT one())", "BEGIN ATOMIC"),
+    ("CREATE SCHEMA aux; CREATE TABLE aux.p (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM aux.p",
+     "outside schema"),
+    ("CREATE TABLE t (id int PRIMARY KEY); CREATE MATERIALIZED VIEW mv WITH (fillfactor = 70) AS SELECT * FROM t",
+     "materialized view mv: storage parameters"),
     ("CREATE SCHEMA aux; CREATE FUNCTION aux.trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';"
      "CREATE TABLE t (id int PRIMARY KEY); CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION aux.trg()",
-     "trigger tg"),
+     "depends on function aux.trg()"),
     ("CREATE TYPE pair AS (a int, b int); CREATE DOMAIN dp AS pair", "domain dp: its base type"),
     ("CREATE DOMAIN dv AS int; ALTER DOMAIN dv ADD CONSTRAINT pos CHECK (VALUE > 0) NOT VALID", "NOT VALID"),
     ('CREATE DOMAIN dc AS text COLLATE "C"', "domain dc: a non-default collation"),
@@ -213,8 +218,6 @@ REFUSED = [
     ("CREATE TYPE r AS RANGE (subtype = int4); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),
     ("CREATE TYPE pair AS (a int, b int); CREATE TABLE t (id int PRIMARY KEY, p pair)", "composite type pair"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE RULE nope AS ON DELETE TO t DO INSTEAD NOTHING", "rule nope"),
-    ("CREATE TABLE t (id int PRIMARY KEY); ALTER TABLE t ENABLE ROW LEVEL SECURITY", "row-level security"),
-    ("CREATE TABLE t (id int PRIMARY KEY); CREATE POLICY pol ON t USING (true)", "policy pol"),
     ("CREATE TABLE t (id int, PRIMARY KEY (id)) PARTITION BY RANGE (id)", "partitioned table"),
     ("CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (x int) INHERITS (p)", "partitioning/inheritance"),
     ("CREATE UNLOGGED TABLE t (id int PRIMARY KEY)", "UNLOGGED"),
@@ -261,20 +264,18 @@ def test_invalid_index_is_refused(create_database):
 def test_every_problem_is_reported_at_once(create_database):
     with connect(create_database()) as c:
         c.execute("CREATE TABLE a (x int); CREATE TABLE b (id int PRIMARY KEY, m tsvector);"
-                  "CREATE VIEW v AS SELECT 1")
+                  "CREATE TYPE pair AS (a int, b int)")
         c.commit()
         with pytest.raises(UnsupportedSchemaError) as exc:
             capture_schema(c)
     text = str(exc.value)
-    assert "table a: has no primary key" in text and "tsvector" in text and "v: views" in text
+    assert "table a: has no primary key" in text and "tsvector" in text and "pair: composite" in text
     assert len(exc.value.problems) == 3
 
 
 # -- warnings -------------------------------------------------------------------
 
 @pytest.mark.parametrize("ddl, message", [
-    ("COMMENT ON TABLE t IS 'hi'", "table t: its comment"),
-    ("COMMENT ON COLUMN t.s IS 'hi'", "column t.s: its comment"),
     ("GRANT SELECT ON t TO PUBLIC", "table t: GRANTs"),
     ("GRANT SELECT (s) ON t TO PUBLIC", "column t.s: column GRANTs"),
     ("ALTER TABLE t REPLICA IDENTITY FULL", "REPLICA IDENTITY"),

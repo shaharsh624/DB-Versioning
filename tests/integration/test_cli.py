@@ -90,9 +90,9 @@ def test_status_writes_nothing(tmp_path, env):
 
 def test_refusals_exit_with_code_1(tmp_path, env, create_database):
     bad = create_database("pgv_cli_bad")
-    run_sql(bad, "CREATE TABLE nokey (a int); CREATE VIEW v AS SELECT 1")
+    run_sql(bad, "CREATE TABLE nokey (a int); CREATE TYPE pair AS (a int, b int)")
     r = pgv(tmp_path, {**env, cfgmod.ENV_SOURCE: bad}, "init", "--name", "bad")
-    assert r.exit_code == EXIT_REFUSED and "has no primary key" in r.output and "views" in r.output
+    assert r.exit_code == EXIT_REFUSED and "has no primary key" in r.output and "composite" in r.output
     assert not (tmp_path / ".pgv" / "config.toml").exists()
     assert MetadataStore(env[cfgmod.ENV_META]).repository_names() == []
 
