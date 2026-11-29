@@ -1,0 +1,151 @@
+# Phase 4c, 4d, 4e specification (breadth, identity tracking, remote repositories)
+
+STATUS (2026-11-29): **PROPOSED, awaiting the user's approval.** Nothing in this file is built yet.
+New decisions 44-52 are listed in section 4 and in docs/decisions.md as "Proposed".
+
+Context: Phase 4 was split into sub-phases (decision 37). 4a (reliability) is built and merged;
+4b (measurement) is done, its report kept on the local branch `phase-4b-bench`, optimisations deferred.
+This document designs the rest. Each part still gets its own acceptance tests and approval gate.
+
+## 1. 4c Breadth: what pgv can version
+
+### 1.1 Keys that are not a single integer (decisions 44-47)
+
+Today only tables with a single smallint/integer/bigint primary key are accepted. Two cases matter in
+real projects:
+
+**(a) Native UUID primary keys** (common in new projects, recommended by context 2.6).
+* **Record identity = the key itself.** No separate UUID is invented; the key IS the identity, so two
+  branches can never mistake one record for another.
+* **Chunking by the key's leading bits:** a table gets a fixed number of buckets at its first commit
+  (a power of two, sized by the same 16 KB / table-size-over-8192 rule), and a row's bucket is the first
+  bits of its UUID. Random UUIDs (version 4) spread evenly; time-ordered UUIDs (version 7, whose first
+  bits are a timestamp) put new rows in the last buckets, so appends touch few chunks, like integers.
+  Honest cost: with random v4 keys, inserting rows scatters them over many chunks (E2 measured this
+  pattern: many chunks rewritten per commit). That is inherent to random keys, not fixable by pgv.
+
+**(b) Everything else: text, other types, composite keys.**
+* A separate record UUID per row, carried from the parent exactly as for integers.
+* **Hash buckets:** bucket = the first bits of the MD5 of the key's canonical text (its COPY text),
+  with a fixed bucket count chosen at the first commit. MD5 is used only to spread keys evenly, not for
+  security, and gives the same answer on every PostgreSQL version and platform.
+* **Streaming still holds one bucket at a time:** PostgreSQL computes the bucket itself
+  (`ORDER BY bucket, key`), so rows arrive grouped by bucket. Python computes the same value from the
+  key for lookups (merge, identity carry-over).
+* **Sorting inside a chunk is by the key's bytes**, never by the database's collation, which can
+  differ between servers (the same reason E1 sorts by encoded bytes).
+* **Chunk format PGC2:** like PGC1, but with a variable-length key block. PGC1 chunks stay readable,
+  and integer-key tables keep producing PGC1.
+
+**Merge with such keys (decision 46).** Only integer keys with a sequence can be renumbered. For
+UUID keys, the same key on both branches IS the same record: compared normally, with an add/add
+conflict if it differs. For other keys, the same key inserted independently on both branches is a
+conflict ("the same key was created on both branches"), which `--prefer` can settle. pgv cannot invent
+a new natural key.
+
+**Tables without any primary key stay refused (decision 47).** A later option: an explicit key taken
+from a UNIQUE constraint over NOT NULL columns, chosen by you per table. Not part of this phase.
+
+### 1.2 More column types (decision 48)
+Each type is added only after an exact round-trip test, like E1's, and a merge test:
+* network: `inet`, `cidr`, `macaddr`, `macaddr8`;
+* bit strings: `bit(n)`, `varbit`;
+* `xml` (stored and compared as text);
+* ranges and multiranges of supported types (`int4range`, `tstzrange`, `datemultirange`...);
+* `money`: its printed form depends on the session's currency locale (`lc_monetary`), so the pinned
+  session settings gain `lc_monetary = C`, the same reason as DateStyle;
+* domains over supported types (a domain is a schema object: captured with its CHECKs, created first);
+* arrays of all of these.
+Still refused: composite types, extension types (hstore, PostGIS), large objects.
+
+### 1.3 More schema objects (decision 49)
+* **Views:** definition via `pg_get_viewdef`. Created after the tables, ordered by their
+  dependencies on each other.
+* **Materialized views:** the definition is versioned; their DATA is not (it is recomputed). After a
+  restore, pgv runs `REFRESH MATERIALIZED VIEW`, and says so.
+* **Functions and procedures** in SQL or PL/pgSQL: definition via `pg_get_functiondef`. Created
+  BEFORE the tables, because defaults and CHECKs can call them. Other languages are still refused.
+* **Triggers:** definition via `pg_get_triggerdef`. Created LAST, after the data is loaded, so they do
+  not fire on restored rows.
+* **Row-level security policies**, and **comments** (now versioned instead of only warned about).
+* Merge: each object as a whole (definition text, three-way per object, like tables in Phase 3).
+* Still not versioned: extensions, roles, GRANTs (they depend on roles that may not exist where you
+  restore). Event triggers and foreign tables remain refused.
+
+## 2. 4d Exact identity tracking, opt-in (decision 50)
+
+Snapshot comparison cannot see two things (context section 4): a row deleted and re-inserted with
+the same key between commits (it looks like an edit), and a primary-key change (it looks like delete +
+insert, today only warned about). 4d makes both exact, for repositories that ask for it:
+* `pgv track enable` installs a schema `pgv_track` in the working database: one change table, plus a
+  small AFTER trigger on each versioned table. Each trigger writes (table, old key, new key, kind of
+  change) for every insert, update and delete, and for TRUNCATE.
+* The capture reads that change table **in the same snapshot** as the data:
+  * a key change keeps the record's identity;
+  * a delete plus re-insert gets a new identity.
+
+  After a published commit the change table is cleared.
+* **This modifies your database,** so it is strictly opt-in. Its cost is one extra row write per
+  changed row. `pgv track disable` removes everything again. The `pgv_track` schema and its triggers
+  are never versioned themselves; capture recognises them by name and schema.
+* Working databases created by `checkout` get the tracker automatically when the repository uses it.
+* Not chosen: logical decoding (WAL). It needs `wal_level = logical`, which means a server restart and
+  server configuration, plus a replication slot that fills the disk if pgv stops reading it.
+
+## 3. 4e Remote repositories (decision 51)
+
+Share a repository between machines, like `git push` / `git fetch` / `git clone`:
+* **A remote is an object store** (another folder, e.g. a network share, or an S3-compatible bucket)
+  **plus a metadata database** (PostgreSQL, as now). `pgv remote add origin ...` records it, with
+  credentials never stored (environment or the provider's own config files only).
+* **push BRANCH:** upload every object reachable from the branch that the remote lacks. Only then
+  compare-and-swap the remote branch, the same "publish last" rule as a local commit. An interrupted
+  push leaves only orphan objects on the remote (its GC removes them), never a branch pointing at
+  missing data.
+* **fetch:** download commit objects and the remote's branches as read-only "remote-tracking" names
+  (`origin/main`), then merge them with the Phase 3 merge.
+* **clone:** fetch plus checkout. **Partial clone:** fetch commits and manifests only; chunks are
+  downloaded when a restore or checkout first needs them (a local store with the remote behind it).
+* Objects are content-addressed, so a retry after a network failure just continues: an object that
+  arrived is identical whoever sent it.
+* S3 support needs a new dependency (`boto3`), installed only with an extra (`pip install pgv[s3]`).
+  Tests run against MinIO in Docker, a real S3-compatible server, not a mock.
+* Not in this phase: client-side encryption of objects (plan section 12). It is worth adding before
+  pushing data to a shared or cloud store, and the report will say so.
+
+## 4. Decisions to approve
+
+| # | Decision | Recommendation |
+|---|----------|----------------|
+| 44 | Native UUID keys: the key is the record identity; buckets by the UUID's leading bits, fixed count | Yes |
+| 45 | Other and composite keys: record UUIDs as for integers; buckets by MD5 of the key's COPY text (computed by PostgreSQL for streaming, by Python for lookups); in-chunk order by key bytes; chunk format PGC2 | Yes |
+| 46 | Merge: only integer keys with a sequence are renumbered; UUID keys are compared as the same record; other keys created on both branches are a conflict (`--prefer` resolves) | Yes |
+| 47 | Tables without a primary key stay refused | Yes |
+| 48 | New types: network, bit strings, xml, ranges/multiranges, money (lc_monetary pinned), domains, arrays of these; each after an exact round-trip test | Yes |
+| 49 | New schema objects: views, materialized views (data recomputed), SQL/PL/pgSQL functions and procedures, triggers (created after loading), RLS policies, comments; merged as whole objects | Yes |
+| 50 | 4d: opt-in trigger-based tracking in a `pgv_track` schema, read in the capture snapshot; logical decoding not used | Yes |
+| 51 | 4e: remotes = object store (folder or S3) + metadata DB; push publishes last; fetch with remote-tracking names; clone and partial clone; S3 as an optional extra; MinIO for tests | Yes |
+| 52 | Order: 4c keys, then types, then schema objects, then 4d, then 4e; each part has its own acceptance tests and approval gate | Yes |
+
+## 5. Acceptance tests (outline; detailed per part when it starts)
+* **4c keys:**
+  * UUID-key and text-key tables commit, restore, diff and merge exactly, checked by the SQL oracle;
+  * appends with UUID v7 keys touch only the last chunks;
+  * text keys created on both branches are a conflict;
+  * old PGC1 repositories still restore.
+* **4c types:** every new type round-trips value for value; `money` gives the same result under
+  different session locales.
+* **4c objects:**
+  * a database with views, a matview, functions, triggers and policies restores and behaves the same
+    (probes, as in milestone 1);
+  * triggers did not fire during restore;
+  * a disjoint view change and a function change merge; conflicting definitions are refused.
+* **4d:**
+  * delete plus re-insert of the same key gets a new identity;
+  * a key change keeps the identity, and the merge then follows it;
+  * disable removes every trace.
+* **4e:**
+  * push and clone between two repositories reproduce every commit exactly;
+  * a push interrupted midway never moves the remote branch;
+  * a partial clone restores while downloading only the needed chunks;
+  * the same tests run against a local folder and against MinIO.
