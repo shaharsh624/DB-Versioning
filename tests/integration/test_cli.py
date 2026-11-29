@@ -90,9 +90,9 @@ def test_status_writes_nothing(tmp_path, env):
 
 def test_refusals_exit_with_code_1(tmp_path, env, create_database):
     bad = create_database("pgv_cli_bad")
-    run_sql(bad, "CREATE TABLE nokey (a int); CREATE VIEW v AS SELECT 1")
+    run_sql(bad, "CREATE TABLE nokey (a int); CREATE TYPE pair AS (a int, b int)")
     r = pgv(tmp_path, {**env, cfgmod.ENV_SOURCE: bad}, "init", "--name", "bad")
-    assert r.exit_code == EXIT_REFUSED and "has no primary key" in r.output and "views" in r.output
+    assert r.exit_code == EXIT_REFUSED and "has no primary key" in r.output and "composite" in r.output
     assert not (tmp_path / ".pgv" / "config.toml").exists()
     assert MetadataStore(env[cfgmod.ENV_META]).repository_names() == []
 
@@ -155,3 +155,59 @@ def test_odd_names_survive_the_config_file(tmp_path):
     cfgmod.save(cfgmod.Config(tmp_path, 'my "repo" \\ é', "App Schema", "C:\\data\\objects"))
     back = cfgmod.load(tmp_path)
     assert (back.name, back.schema, back.store) == ('my "repo" \\ é', "App Schema", "C:\\data\\objects")
+
+
+def test_track_enable_status_disable(tmp_path, env):
+    assert pgv(tmp_path, env, "init", "--name", "trk").exit_code == 0
+    assert pgv(tmp_path, env, "commit", "-m", "first", "--author", "a").exit_code == 0
+    r = pgv(tmp_path, env, "track", "status")
+    assert r.exit_code == 0 and "tracking is off" in r.output and "not installed" in r.output
+    r = pgv(tmp_path, env, "track", "enable")
+    assert r.exit_code == 0 and "enabled for main" in r.output and "pgv track disable" in r.output, r.output
+    run_sql(env[cfgmod.ENV_SOURCE], "UPDATE staff SET id = 9000 WHERE id = 1")
+    r = pgv(tmp_path, env, "track", "status")
+    assert "tracking is on" in r.output and "1 logged change(s)" in r.output
+    r = pgv(tmp_path, env, "commit", "-m", "key change", "--author", "a")
+    assert r.exit_code == 0 and "(+0 ~1 -0)" in r.output, r.output        # one record, moved: not -1 +1
+    r = pgv(tmp_path, env, "track", "disable")
+    assert r.exit_code == 0 and "removed from main" in r.output
+    assert "tracking is off" in pgv(tmp_path, env, "track", "status").output
+
+
+def test_remote_push_partial_clone_fetch_and_merge(tmp_path, env, create_database, databases):
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    def no_password(dsn):
+        d = conninfo_to_dict(dsn)
+        pw = d.pop("password", None)
+        return make_conninfo(**d), pw
+    remote_meta, pw = no_password(create_database("pgv_cli_remote"))
+    env = {**env, "PGPASSWORD": pw or ""}
+    a, b = tmp_path / "a", tmp_path / "b"
+    assert pgv(a, env, "init", "--name", "alpha").exit_code == 0
+    assert pgv(a, env, "commit", "-m", "first", "--author", "a").exit_code == 0
+    r = pgv(a, env, "remote", "add", "origin", str(tmp_path / "remote"), "--remote-meta", remote_meta,
+            "--remote-repo", "team")
+    assert r.exit_code == 0, r.output
+    r = pgv(a, env, "push")
+    assert r.exit_code == 0 and "pushed main to origin: 1 commit(s)" in r.output, r.output
+    env_b = {**env, cfgmod.ENV_META: create_database("pgv_cli_meta_b"), cfgmod.ENV_SERVER: ADMIN_DSN}
+    r = pgv(b, env_b, "clone", str(tmp_path / "remote"), "--remote-meta", remote_meta, "--remote-repo", "team",
+            "--name", "beta", "--partial")
+    assert r.exit_code == 0 and "chunk(s) left on the remote" in r.output and "download on first use" in r.output, \
+        r.output
+    assert "lazy_remote" in (b / ".pgv" / "config.toml").read_text()
+    assert "nothing to commit" in pgv(b, env_b, "status").output
+    with connect(ADMIN_DSN) as c:
+        beta_db = c.execute("SELECT datname FROM pg_database WHERE datname LIKE 'beta_main%'").fetchone()[0]
+    databases.created.append(beta_db)
+    run_sql(make_conninfo(ADMIN_DSN, dbname=beta_db), "UPDATE staff SET name = 'from beta' WHERE id = 1")
+    assert pgv(b, env_b, "commit", "-m", "beta", "--author", "b").exit_code == 0
+    assert pgv(b, env_b, "push").exit_code == 0
+    r = pgv(a, env, "fetch")
+    assert r.exit_code == 0 and "origin/main" in r.output, r.output
+    r = pgv(a, env, "merge", "origin/main")
+    assert r.exit_code == 0, r.output
+    with connect(env[cfgmod.ENV_SOURCE]) as c:
+        assert c.execute("SELECT name FROM staff WHERE id = 1").fetchone() == ("from beta",)
+    assert "origin/main" in pgv(a, env, "remote", "list").output

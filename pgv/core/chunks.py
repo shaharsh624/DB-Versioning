@@ -36,7 +36,9 @@ from uuid import UUID
 
 from pgv.errors import ChunkFormatError
 
-MAGIC = b"PGC1"
+MAGIC = b"PGC1"            # integer keys: int64 key block
+MAGIC2 = b"PGC2"           # uuid / hash keys (Phase 4c): length-prefixed key bytes, sorted bytewise
+_KEYLEN = struct.Struct(">H")
 _HEADER = struct.Struct(">4sI")
 INT64_MIN, INT64_MAX = -(2 ** 63), 2 ** 63 - 1
 MIN_CHUNK_BYTES = 16 * 1024          # decision 10: never aim below 16 KB ...
@@ -46,7 +48,7 @@ TARGET_CHUNKS_PER_TABLE = 8192       # ... nor above ~8192 chunks per table
 @dataclass(frozen=True)
 class Chunk:
     uuids: tuple[UUID, ...]
-    keys: tuple[int, ...]
+    keys: tuple[int, ...] | tuple[bytes, ...]   # ints (PGC1) or canonical key bytes (PGC2)
     data: bytes                       # the n COPY lines, concatenated
 
     def __post_init__(self) -> None:
@@ -75,14 +77,21 @@ def _validate(uuids: Sequence[UUID], keys: Sequence[int], data: bytes) -> None:
             raise ChunkFormatError(f"record identity {u!r} is not a UUID")
     if len(set(uuids)) != n:
         raise ChunkFormatError("the same record UUID appears twice in one chunk")
-    prev: int | None = None
+    as_bytes = isinstance(keys[0], bytes)
+    prev = None
     for k in keys:
-        if type(k) is not int:     # bool is an int subclass; refuse it too
-            raise ChunkFormatError(f"primary key {k!r} is not an integer")
-        if not INT64_MIN <= k <= INT64_MAX:
-            raise ChunkFormatError(f"primary key {k} does not fit in 64 bits")
+        if as_bytes:
+            if not isinstance(k, bytes):
+                raise ChunkFormatError("a chunk mixes integer and text keys")
+            if len(k) > 0xFFFF:          # (an EMPTY key is legal: a text primary key can be '')
+                raise ChunkFormatError(f"a key of {len(k)} bytes cannot be stored (at most 65535 bytes)")
+        else:
+            if type(k) is not int:     # bool is an int subclass; refuse it too
+                raise ChunkFormatError(f"primary key {k!r} is not an integer")
+            if not INT64_MIN <= k <= INT64_MAX:
+                raise ChunkFormatError(f"primary key {k} does not fit in 64 bits")
         if prev is not None and k <= prev:
-            raise ChunkFormatError(f"primary keys not strictly increasing ({prev} then {k})")
+            raise ChunkFormatError(f"primary keys not strictly increasing ({prev!r} then {k!r})")
         prev = k
     newlines = data.count(b"\n")
     if newlines != n or not data.endswith(b"\n"):
@@ -91,6 +100,9 @@ def _validate(uuids: Sequence[UUID], keys: Sequence[int], data: bytes) -> None:
 
 def encode_chunk(chunk: Chunk) -> bytes:
     n = chunk.rows
+    if isinstance(chunk.keys[0], bytes):
+        keyblock = b"".join(_KEYLEN.pack(len(k)) + k for k in chunk.keys)      # type: ignore[arg-type]
+        return b"".join((_HEADER.pack(MAGIC2, n), b"".join(u.bytes for u in chunk.uuids), keyblock, chunk.data))
     return b"".join((
         _HEADER.pack(MAGIC, n),
         b"".join(u.bytes for u in chunk.uuids),
@@ -107,6 +119,8 @@ def decode_chunk(blob: bytes) -> Chunk:
     if len(blob) < _HEADER.size:
         raise ChunkFormatError("chunk is truncated (no header)")
     magic, n = _HEADER.unpack_from(blob, 0)
+    if magic == MAGIC2:
+        return _decode_pgc2(blob, n)
     if magic != MAGIC:
         raise ChunkFormatError(f"not a pgv chunk (magic {magic!r})")
     ids_end = _HEADER.size + 16 * n
@@ -116,6 +130,24 @@ def decode_chunk(blob: bytes) -> Chunk:
     uuids = tuple(UUID(bytes=blob[i:i + 16]) for i in range(_HEADER.size, ids_end, 16))
     keys = struct.unpack_from(f">{n}q", blob, ids_end)
     return Chunk(uuids, keys, blob[keys_end:])
+
+
+def _decode_pgc2(blob: bytes, n: int) -> Chunk:
+    ids_end = _HEADER.size + 16 * n
+    if len(blob) < ids_end:
+        raise ChunkFormatError(f"chunk is truncated: header says {n} rows")
+    uuids = tuple(UUID(bytes=blob[i:i + 16]) for i in range(_HEADER.size, ids_end, 16))
+    keys, pos = [], ids_end
+    for _ in range(n):
+        if pos + 2 > len(blob):
+            raise ChunkFormatError("chunk is truncated inside its key block")
+        (length,) = _KEYLEN.unpack_from(blob, pos)
+        pos += 2
+        if pos + length > len(blob):
+            raise ChunkFormatError("chunk is truncated inside its key block")
+        keys.append(blob[pos:pos + length])
+        pos += length
+    return Chunk(uuids, tuple(keys), blob[pos:])
 
 
 # -- key ranges ---------------------------------------------------------------

@@ -24,6 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
+from pgv.postgres.objects import KINDS
 from pgv.postgres.schema import Column, Schema, Table
 
 T = TypeVar("T")
@@ -93,8 +94,8 @@ def _merge_table(b: Table, o: Table, t: Table, conflicts: list[SchemaConflict]) 
         return None
     order = [c.name for c in o.columns if c.name in cols] + \
             [c.name for c in t.columns if c.name in cols and c.name not in {x.name for x in o.columns}]
-    if pk not in cols:
-        conflicts.append(SchemaConflict("primary key", name, f"the merged table has no column {pk!r} for its key"))
+    if not set(pk) <= set(cols):
+        conflicts.append(SchemaConflict("primary key", name, f"the merged table lacks a column of its key {pk!r}"))
         return None
     return Table(name, tuple(cols[c] for c in order), pk, tuple(cons[k] for k in sorted(cons)),
                  tuple(idx[k] for k in sorted(idx)))
@@ -108,6 +109,13 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
                                      f"({base.name!r}, {ours.name!r}, {theirs.name!r})")]
     enums = _merge_keyed(base.enums, ours.enums, theirs.enums, "enum", "", conflicts)
     seqs = _merge_keyed(base.sequences, ours.sequences, theirs.sequences, "sequence", "", conflicts)
+    domains = _merge_keyed(base.domains, ours.domains, theirs.domains, "domain", "", conflicts)
+    objects = {}
+    for kind in KINDS:                       # each function, view, trigger... as a whole (decision 49)
+        def of(s: Schema) -> dict:
+            return {o.name: o for o in s.objects.values() if o.kind == kind}
+        for o in _merge_keyed(of(base), of(ours), of(theirs), kind, "", conflicts).values():
+            objects[o.key] = o
     tables: dict[str, Table] = {}
     for name in sorted(set(base.tables) | set(ours.tables) | set(theirs.tables)):
         b, o, t = base.tables.get(name), ours.tables.get(name), theirs.tables.get(name)
@@ -123,6 +131,17 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
             conflicts.append(SchemaConflict("table", name, how))
         elif result is not None:
             tables[name] = result
+    # something an object needs was removed by the other side (only checked once everything
+    # else merged: an object left out because IT conflicts is not "removed")
+    for o in (objects.values() if not conflicts else ()):
+        for d in o.depends:
+            kind, _, name = d.partition(":")
+            if (name not in tables) if kind == "table" else (d not in objects):
+                conflicts.append(SchemaConflict(o.kind, o.name, f"depends on {kind} {name}, which the merge "
+                                                                f"removes"))
     if conflicts:
         return None, sorted(conflicts)
-    return Schema(ours.name, enums, seqs, tables), []
+    # creation order: ours' order, then theirs' additions (a domain is based on an EARLIER one)
+    order = [n for n in ours.domains if n in domains] + [n for n in theirs.domains if n in domains
+                                                           and n not in ours.domains]
+    return Schema(ours.name, enums, seqs, tables, {n: domains[n] for n in order}, dict(sorted(objects.items()))), []

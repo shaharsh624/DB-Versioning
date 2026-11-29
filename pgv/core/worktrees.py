@@ -28,10 +28,12 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from pgv.core import tracking
 from pgv.core.ancestry import Ancestry
 from pgv.core.metadata import Worktree
 from pgv.core.repository import CommitResult, Repository
 from pgv.core.reset import ResetResult, reset_database
+from pgv.core.restorer import load_commit
 from pgv.core.status import StatusReport
 from pgv.errors import RepositoryError, UnsupportedSchemaError
 from pgv.postgres.connection import connect, database_identity, drop_database
@@ -111,6 +113,62 @@ class Workspace:
         self.repo.meta.add_worktree(self.repo.id, w)
         return w
 
+    # -- identity tracking (decision 50) ----------------------------------------------
+    def _tracking_on(self) -> bool:
+        return self.repo.meta.get_repository(self.repo.info.name).tracking
+
+    def _install_tracking(self, dsn: str, base: str) -> None:
+        with connect(dsn) as conn, conn.transaction():
+            tracking.install(conn, load_commit(self.repo.store, base).schema, base)
+
+    def track_enable(self) -> list[str]:
+        """Install the tracker in EVERY working database, then mark the repository, so working
+        databases created later get it too.  Each database must be committed (clean): changes
+        made before tracking started could not be tracked."""
+        targets = []
+        for branch, w in sorted(self.worktrees().items()):
+            _, dsn = self.bound_dsn(branch)
+            if w.base_commit is None:
+                raise RepositoryError(f"the working database of {branch!r} has no commit yet; commit it first")
+            if not self.repo.status(dsn, branch, base=w.base_commit).clean:
+                raise RepositoryError(f"the working database of {branch!r} has uncommitted changes; commit them "
+                                      f"first (changes made before tracking starts cannot be tracked)")
+            targets.append((branch, dsn, w.base_commit))
+        done: list[str] = []
+        try:
+            for branch, dsn, base in targets:
+                self._install_tracking(dsn, base)
+                done.append(dsn)
+        except BaseException:
+            for dsn in done:                          # all or nothing
+                with connect(dsn) as conn, conn.transaction():
+                    tracking.remove(conn, self.repo.info.schema_name)
+            raise
+        self.repo.meta.set_tracking(self.repo.id, True)
+        return [b for b, _, _ in targets]
+
+    def track_disable(self) -> list[str]:
+        """Remove every trace of the tracker from every working database, and unmark the repository."""
+        out = []
+        for branch in sorted(self.worktrees()):
+            _, dsn = self.bound_dsn(branch)
+            with connect(dsn) as conn, conn.transaction():
+                if tracking.installed(conn):
+                    tracking.remove(conn, self.repo.info.schema_name)
+                    out.append(branch)
+        self.repo.meta.set_tracking(self.repo.id, False)
+        return out
+
+    def track_status(self) -> tuple[bool, dict[str, int | None]]:
+        """(repository flag, branch -> logged changes waiting for the next commit, or None if not installed)."""
+        out: dict[str, int | None] = {}
+        for branch in sorted(self.worktrees()):
+            _, dsn = self.bound_dsn(branch)
+            with connect(dsn) as conn:
+                out[branch] = (conn.execute("SELECT count(*) FROM pgv_track.changes").fetchone()[0]
+                               if tracking.installed(conn) else None)
+        return self._tracking_on(), out
+
     def status(self, branch: str) -> StatusReport:
         w, dsn = self.bound_dsn(branch)
         return self.repo.status(dsn, branch, base=w.base_commit)
@@ -189,6 +247,8 @@ class Workspace:
         dsn = make_conninfo(self.server_dsn, dbname=name)
         try:
             self.repo.restore(head, dsn)
+            if self._tracking_on():                   # the repository tracks identities: so does this database
+                self._install_tracking(dsn, head)
             with connect(dsn) as conn:
                 server, dbname, oid = database_identity(conn)
             w = Worktree(branch, server, dbname, oid, head, created_by_pgv=True)

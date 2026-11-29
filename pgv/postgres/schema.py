@@ -19,9 +19,12 @@ transaction) on top of the always-pinned session settings.
 Everything is sorted by name, so the same schema always produces the same
 canonical JSON, hence the same object hash.
 
+Phase 4c adds domains (here) and functions, procedures, views, materialized
+views, triggers, row-level security, policies and comments (pgv/postgres/objects.py).
+
 Refusals.  Anything pgv cannot recreate exactly is REFUSED with an
 UnsupportedSchemaError that lists every problem (never "silently skipped").
-Comments, GRANTs and a few cosmetic table settings are only WARNED about: they
+GRANTs and a few cosmetic table settings are only WARNED about: they
 do not change data or behaviour of queries, but they are not restored.
 Ownership is never restored either: restored objects belong to the role that
 runs the restore (like `pg_dump --no-owner`).
@@ -41,10 +44,12 @@ from pgv.core.canonical import (
 )
 from pgv.errors import ManifestFormatError, UnsupportedSchemaError
 from pgv.postgres.connection import ensure_pinned
-from pgv.postgres.serialization import SUPPORTED_BASE_TYPES
+from pgv.postgres.objects import SchemaObject, capture_objects, decode_objects, encode_objects
+from pgv.postgres.serialization import SUPPORTED_BASE_TYPES, SUPPORTED_RANGE_TYPES
 
 SCHEMA_FORMAT = "pgv-schema/1"
 INTEGER_KEY_TYPES = {"int2": "smallint", "int4": "integer", "int8": "bigint"}
+_TYPE_KIND_NAME = {"smallint": "int2", "integer": "int4", "bigint": "int8", "uuid": "uuid"}
 SEQUENCE_TYPES = frozenset(INTEGER_KEY_TYPES.values())
 CONSTRAINT_KINDS = ("p", "u", "x", "c", "f")          # restore order inside post-data
 IDENTITY_KINDS = {"a": "always", "d": "by default"}
@@ -78,9 +83,24 @@ class Index:
 class Table:
     name: str
     columns: tuple[Column, ...]   # in table order (attnum)
-    pk: str                       # the single integer primary-key column
+    pk: tuple[str, ...]           # primary-key columns in key order (a plain str is accepted for one)
     constraints: tuple[Constraint, ...]
     indexes: tuple[Index, ...]    # indexes that do NOT belong to a constraint
+
+    def __post_init__(self) -> None:
+        if isinstance(self.pk, str):
+            object.__setattr__(self, "pk", (self.pk,))
+
+    @property
+    def key_kind(self) -> str:
+        """int | uuid | hash: how rows are identified and chunked (pgv/core/keys.py)."""
+        types = {c.name: c.type for c in self.columns}
+        names = tuple(_TYPE_KIND_NAME.get(types[k], types[k]) for k in self.pk)
+        if len(names) == 1 and names[0] in ("int2", "int4", "int8"):
+            return "int"
+        if names == ("uuid",):
+            return "uuid"
+        return "hash"
 
 
 @dataclass(frozen=True)
@@ -98,11 +118,26 @@ class Sequence:
 
 
 @dataclass(frozen=True)
+class Domain:
+    """CREATE DOMAIN name AS base_type [DEFAULT ...] [NOT NULL] [CONSTRAINT c CHECK (...)] (decision 48).
+    Created COMPLETE before loading, so COPY checks every value as it arrives.  (Adding the rules
+    after loading, like table constraints, is impossible in general: PostgreSQL refuses ALTER DOMAIN
+    once any column holds an ARRAY of the domain.)"""
+    name: str
+    base_type: str                         # as format_type() prints it, with search_path = the schema
+    not_null: bool = False
+    default: str | None = None
+    checks: tuple[tuple[str, str], ...] = ()      # (constraint name, definition), sorted by name
+
+
+@dataclass(frozen=True)
 class Schema:
     name: str
     enums: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sequences: dict[str, Sequence] = field(default_factory=dict)
     tables: dict[str, Table] = field(default_factory=dict)
+    domains: dict[str, Domain] = field(default_factory=dict)     # in creation order (dependencies first)
+    objects: dict[str, SchemaObject] = field(default_factory=dict)  # functions, views, triggers... by key
 
     def qualified(self, name: str) -> str:
         return f"{self.name}.{name}"
@@ -117,7 +152,15 @@ class SchemaCapture:
 # -- canonical encoding -----------------------------------------------------------
 
 def encode_schema(s: Schema) -> bytes:
+    extra = {}
+    if s.domains:            # only when used, so schemas without domains keep their exact bytes
+        extra["domains"] = [{"name": d.name, "base_type": d.base_type, "not_null": d.not_null,
+                             "default": d.default, "checks": [list(c) for c in d.checks]}
+                            for d in s.domains.values()]
+    if s.objects:            # likewise
+        extra["objects"] = encode_objects(s.objects)
     return canonical_json({
+        **extra,
         "format": SCHEMA_FORMAT,
         "name": s.name,
         "enums": {n: list(labels) for n, labels in s.enums.items()},
@@ -125,7 +168,7 @@ def encode_schema(s: Schema) -> bytes:
                           "max": q.max_value, "cache": q.cache, "cycle": q.cycle,
                           "owned_by": list(q.owned_by) if q.owned_by else None, "identity": q.identity}
                       for n, q in s.sequences.items()},
-        "tables": {n: {"pk": t.pk,
+        "tables": {n: {"pk": t.pk[0] if len(t.pk) == 1 else list(t.pk),
                        "columns": [{"name": c.name, "type": c.type, "not_null": c.not_null, "default": c.default,
                                     "identity": c.identity} for c in t.columns],
                        "constraints": [{"name": c.name, "kind": c.kind, "definition": c.definition}
@@ -140,7 +183,24 @@ def _opt_str(v: object, what: str) -> str | None:
 
 
 def decode_schema(blob: bytes) -> Schema:
-    d = require_fields(parse_canonical(blob, "schema"), {"format", "name", "enums", "sequences", "tables"}, "schema")
+    d = parse_canonical(blob, "schema")
+    domains_raw = d.pop("domains", []) if isinstance(d, dict) else []
+    objects = decode_objects(d.pop("objects", []) if isinstance(d, dict) else [])
+    d = require_fields(d, {"format", "name", "enums", "sequences", "tables"}, "schema")
+    domains: dict[str, Domain] = {}
+    for x in req_list(domains_raw, "domains"):
+        require_fields(x, {"name", "base_type", "not_null", "default", "checks"}, "domain")
+        checks = []
+        for c in req_list(x["checks"], "domain checks"):
+            c = req_list(c, "domain check")
+            if len(c) != 2:
+                raise ManifestFormatError("a domain check is [name, definition]")
+            checks.append((req_str(c[0], "check name"), req_str(c[1], "check definition")))
+        n = req_str(x["name"], "domain name")
+        if n in domains:
+            raise ManifestFormatError(f"domain {n} appears twice")
+        domains[n] = Domain(n, req_str(x["base_type"], "domain base type"), req_bool(x["not_null"], "not_null"),
+                            _opt_str(x["default"], "domain default"), tuple(checks))
     if d["format"] != SCHEMA_FORMAT:
         raise ManifestFormatError(f"unsupported schema format {d['format']!r} (this pgv reads {SCHEMA_FORMAT})")
     enums = {n: tuple(req_str(x, f"enum {n} label") for x in req_list(v, f"enum {n}"))
@@ -182,11 +242,14 @@ def decode_schema(blob: bytes) -> Schema:
         idx = [Index(req_str(i["name"], "index name"), req_str(i["definition"], "index definition"))
                for i in (require_fields(i, {"name", "definition"}, f"index of {n}")
                          for i in req_list(t["indexes"], f"table {n} indexes"))]
-        pk = req_str(t["pk"], "pk")
-        if pk not in {c.name for c in cols}:
-            raise ManifestFormatError(f"table {n}: primary key {pk!r} is not a column")
+        pk_raw = t["pk"]
+        pk = (req_str(pk_raw, "pk"),) if isinstance(pk_raw, str) else             tuple(req_str(x, "pk column") for x in req_list(pk_raw, "pk"))
+        if not pk or len(pk) == 1 and isinstance(pk_raw, list):
+            raise ManifestFormatError(f"table {n}: a one-column primary key is written as a string")
+        if not set(pk) <= {c.name for c in cols}:
+            raise ManifestFormatError(f"table {n}: primary key {pk!r} is not made of its columns")
         tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx))
-    return Schema(req_str(d["name"], "schema name"), enums, seqs, tables)
+    return Schema(req_str(d["name"], "schema name"), enums, seqs, tables, domains, objects)
 
 
 # -- capture --------------------------------------------------------------------
@@ -211,14 +274,16 @@ def capture_schema(conn: psycopg.Connection, schema: str = "public") -> SchemaCa
     _check_other_objects(conn, ns, problems, warnings)
     _check_external_dependencies(conn, ns, schema, problems)
     enums = _capture_enums(conn, ns)
+    domains = _capture_domains(conn, ns, problems, warnings)
     sequences = _capture_sequences(conn, ns, problems, warnings)
     tables = _capture_tables(conn, ns, enums, problems, warnings)
+    objects = capture_objects(conn, ns, schema, set(domains), problems, warnings)
     for seq in sequences.values():
         if seq.owned_by and seq.owned_by[0] not in tables:
             problems.append(f"sequence {seq.name} is owned by {seq.owned_by[0]}, which is not a versioned table")
     if problems:
         raise UnsupportedSchemaError(schema, sorted(set(problems)))
-    return SchemaCapture(Schema(schema, enums, sequences, tables), sorted(set(warnings)))
+    return SchemaCapture(Schema(schema, enums, sequences, tables, domains, objects), sorted(set(warnings)))
 
 
 _REL_KIND = {"v": "view", "m": "materialized view", "f": "foreign table", "c": "composite type",
@@ -235,6 +300,12 @@ def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) ->
         FROM pg_class c WHERE c.relnamespace = %s ORDER BY c.relname""", (ns,)).fetchall()
     for (name, kind, persistence, is_partition, rls, force_rls, options, tablespace, acl, replident,
          inherits, comment) in rows:
+        if kind in ("v", "m"):                  # captured by objects.py
+            if acl:
+                warnings.append(f"{_REL_KIND[kind]} {name}: GRANTs are not preserved")
+            if tablespace:
+                problems.append(f"{_REL_KIND[kind]} {name}: a non-default tablespace is not supported")
+            continue
         if kind in _REL_KIND:
             problems.append(f"{name}: {_REL_KIND[kind]}s are not supported")
             continue
@@ -248,29 +319,20 @@ def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) ->
             problems.append(f"{what} {name}: temporary objects cannot be versioned")
         if is_partition or inherits:
             problems.append(f"table {name}: partitioning/inheritance is not supported")
-        if rls or force_rls:
-            problems.append(f"table {name}: row-level security is not supported")
         if options and kind != "i":            # index options are part of pg_get_indexdef's text
             problems.append(f"{what} {name}: storage parameters {options} are not supported")
         if tablespace:
             problems.append(f"{what} {name}: a non-default tablespace is not supported")
         if acl and kind != "i":
             warnings.append(f"{what} {name}: GRANTs are not preserved")
-        if comment:
-            warnings.append(f"{what} {name}: its comment is not preserved")
         if kind == "r" and replident != "d":
             warnings.append(f"table {name}: REPLICA IDENTITY setting is not preserved")
 
 
 def _check_other_objects(conn, ns: int, problems: list[str], warnings: list[str]) -> None:
-    for (name, kind) in conn.execute(
-            "SELECT p.oid::regprocedure::text, p.prokind::text FROM pg_proc p WHERE p.pronamespace = %s "
-            "ORDER BY 1", (ns,)):
-        what = {"f": "function", "p": "procedure", "a": "aggregate", "w": "window function"}.get(kind, "routine")
-        problems.append(f"{what} {name}: functions and procedures are not supported")
     for (name, typtype) in conn.execute("""
             SELECT t.typname, t.typtype::text FROM pg_type t
-            WHERE t.typnamespace = %s AND t.typtype <> 'e'
+            WHERE t.typnamespace = %s AND t.typtype NOT IN ('e', 'd')    -- enums, domains: captured
               AND NOT (t.typtype = 'b' AND t.typcategory = 'A')   -- automatic array types
               AND t.typtype <> 'c'      -- row types of tables; standalone composites are reported as relations
             ORDER BY 1""", (ns,)):
@@ -279,17 +341,9 @@ def _check_other_objects(conn, ns: int, problems: list[str], warnings: list[str]
             continue                          # reported together with its range type
         problems.append(f"{what} {name}: {what}s are not supported")
     for (table, name) in conn.execute("""
-            SELECT c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
-            WHERE c.relnamespace = %s AND NOT t.tgisinternal ORDER BY 1, 2""", (ns,)):
-        problems.append(f"table {table}: trigger {name} is not supported")
-    for (table, name) in conn.execute("""
             SELECT c.relname, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
             WHERE c.relnamespace = %s AND c.relkind = 'r' ORDER BY 1, 2""", (ns,)):
         problems.append(f"table {table}: rule {name} is not supported")
-    for (table, name) in conn.execute("""
-            SELECT c.relname, p.polname FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
-            WHERE c.relnamespace = %s ORDER BY 1, 2""", (ns,)):
-        problems.append(f"table {table}: policy {name} (row-level security) is not supported")
     for catalog, column, what in (("pg_operator", "oprnamespace", "operator"),
                                   ("pg_opclass", "opcnamespace", "operator class"),
                                   ("pg_opfamily", "opfnamespace", "operator family"),
@@ -309,8 +363,8 @@ def _check_other_objects(conn, ns: int, problems: list[str], warnings: list[str]
         warnings.append("ALTER DEFAULT PRIVILEGES for the schema are not preserved")
     for (name,) in conn.execute("""
             SELECT t.typname FROM pg_type t WHERE t.typnamespace = %s AND t.typtype = 'e'
-              AND (t.typacl IS NOT NULL OR obj_description(t.oid, 'pg_type') IS NOT NULL)""", (ns,)):
-        warnings.append(f"type {name}: GRANTs/comment are not preserved")
+              AND t.typacl IS NOT NULL""", (ns,)):
+        warnings.append(f"type {name}: GRANTs are not preserved")
 
 
 def _check_external_dependencies(conn, ns: int, schema: str, problems: list[str]) -> None:
@@ -323,7 +377,15 @@ def _check_external_dependencies(conn, ns: int, schema: str, problems: list[str]
             UNION ALL SELECT 'pg_type'::regclass, oid FROM pg_type WHERE typnamespace = %(ns)s
             UNION ALL SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE connamespace = %(ns)s
             UNION ALL SELECT 'pg_attrdef'::regclass, d.oid FROM pg_attrdef d
-                      JOIN pg_class c ON c.oid = d.adrelid WHERE c.relnamespace = %(ns)s)
+                      JOIN pg_class c ON c.oid = d.adrelid WHERE c.relnamespace = %(ns)s
+            UNION ALL SELECT 'pg_rewrite'::regclass, r.oid FROM pg_rewrite r
+                      JOIN pg_class c ON c.oid = r.ev_class WHERE c.relnamespace = %(ns)s
+            UNION ALL SELECT 'pg_proc'::regclass, oid FROM pg_proc WHERE pronamespace = %(ns)s
+            UNION ALL SELECT 'pg_trigger'::regclass, t.oid FROM pg_trigger t
+                      JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = %(ns)s
+                      AND NOT (t.tgname IN ('pgv_track', 'pgv_track_truncate') AND EXISTS (SELECT 1 FROM pg_proc tp WHERE tp.oid = t.tgfoid AND tp.pronamespace = to_regnamespace('pgv_track')))
+            UNION ALL SELECT 'pg_policy'::regclass, p.oid FROM pg_policy p
+                      JOIN pg_class c ON c.oid = p.polrelid WHERE c.relnamespace = %(ns)s)
         SELECT DISTINCT (pg_identify_object(d.classid, d.objid, d.objsubid)).identity,
                d.deptype::text, r.type, r.identity
         FROM pg_depend d JOIN ours o ON o.classid = d.classid AND o.objid = d.objid,
@@ -350,6 +412,68 @@ def _capture_enums(conn, ns: int) -> dict[str, tuple[str, ...]]:
                                    AND NOT EXISTS (SELECT 1 FROM pg_enum WHERE enumtypid = pg_type.oid)""", (ns,)):
         out[name] = ()                    # an enum with no labels yet is legal
     return dict(sorted(out.items()))
+
+
+def _type_ok(name: str, kind: str, nsp: int, ns: int, pg_catalog: int, domains_here: set[str]) -> bool:
+    """Can a value of this (scalar) type be saved exactly?"""
+    if nsp == pg_catalog:
+        return (kind == "b" and name in SUPPORTED_BASE_TYPES) or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES)
+    return nsp == ns and (kind == "e" or (kind == "d" and name in domains_here))
+
+
+def _capture_domains(conn, ns: int, problems: list[str], warnings: list[str]) -> dict[str, Domain]:
+    """Domains of the schema, ordered so that a domain comes after the domain it is based on."""
+    pg_catalog = conn.execute("SELECT 'pg_catalog'::regnamespace::oid").fetchone()[0]
+    rows = conn.execute("""
+        SELECT t.oid, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull,
+               pg_get_expr(t.typdefaultbin, 0), t.typcollation <> bt.typcollation,
+               bt.typname, bt.typtype::text, bt.typnamespace, (bt.typcategory = 'A'),
+               et.typname, et.typtype::text, et.typnamespace, t.typacl IS NOT NULL
+        FROM pg_type t
+        JOIN pg_type bt ON bt.oid = t.typbasetype
+        LEFT JOIN pg_type et ON et.oid = bt.typelem AND bt.typcategory = 'A'
+        WHERE t.typnamespace = %s AND t.typtype = 'd' ORDER BY t.typname""", (ns,)).fetchall()
+    names = {r[1] for r in rows}
+    found: dict[str, tuple[Domain, str | None]] = {}
+    for (oid, name, base, not_null, default, collation, bname, bkind, bns, is_array,
+         ename, ekind, ens, acl) in rows:
+        where = f"domain {name}"
+        sname, skind, sns = (ename, ekind, ens) if is_array else (bname, bkind, bns)
+        ok = True
+        if not _type_ok(sname, skind, sns, ns, pg_catalog, names):
+            problems.append(f"{where}: its base type {base} is not supported")
+            ok = False
+        if collation:
+            problems.append(f"{where}: a non-default collation is not supported")
+            ok = False
+        checks = []
+        for cname, cdef, valid in conn.execute("""
+                SELECT conname, pg_get_constraintdef(oid), convalidated FROM pg_constraint
+                WHERE contypid = %s AND contype = 'c' ORDER BY conname""", (oid,)):
+            if not valid:
+                problems.append(f"{where}: constraint {cname} is NOT VALID (not every value was checked)")
+                ok = False
+            checks.append((cname, cdef))
+        if acl:
+            warnings.append(f"{where}: GRANTs are not preserved")
+        if ok:
+            found[name] = (Domain(name, base, bool(not_null), default, tuple(checks)),
+                           sname if skind == "d" and sns == ns else None)
+    ordered: dict[str, Domain] = {}
+
+    def place(n: str, path: tuple[str, ...] = ()) -> None:
+        if n in ordered or n not in found:
+            return
+        if n in path:                                   # PostgreSQL forbids this, but never loop
+            problems.append(f"domain {n} is based on itself")
+            return
+        dep = found[n][1]
+        if dep is not None:
+            place(dep, path + (n,))
+        ordered[n] = found[n][0]
+    for n in sorted(found):
+        place(n)
+    return ordered
 
 
 def _capture_sequences(conn, ns: int, problems: list[str], warnings: list[str]) -> dict[str, Sequence]:
@@ -419,7 +543,10 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
             if nsp != ns:
                 problems.append(f"{where}: enum type {type_sql} is defined in another schema")
                 ok = False
-        elif not (kind == "b" and nsp == pg_catalog and name in SUPPORTED_BASE_TYPES):
+        elif kind == "d" and nsp == ns:
+            pass                     # the domain itself is checked (and refused if needed) by _capture_domains
+        elif not (nsp == pg_catalog and ((kind == "b" and name in SUPPORTED_BASE_TYPES)
+                                         or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES))):
             what = {"d": "domain", "c": "composite type", "r": "range type", "m": "multirange type",
                     "p": "pseudo-type"}.get(kind or "", "type")
             problems.append(f"{where}: {what} {type_sql} is not supported")
@@ -435,14 +562,12 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
             ok = False
         if acl:
             warnings.append(f"{where}: column GRANTs are not preserved")
-        if comment:
-            warnings.append(f"{where}: its comment is not preserved")
         cols.append(Column(col, type_sql, bool(not_null), None if identity else default,
                            IDENTITY_KINDS.get(identity) if identity else None))
     return cols if ok else None
 
 
-def _primary_key(conn, oid: int, table: str, problems: list[str]) -> str | None:
+def _primary_key(conn, oid: int, table: str, problems: list[str]) -> tuple[str, ...] | None:
     rows = conn.execute("""
         SELECT array_agg(a.attname::text ORDER BY k.ord), array_agg(t.typname::text ORDER BY k.ord)
         FROM pg_constraint con
@@ -453,15 +578,11 @@ def _primary_key(conn, oid: int, table: str, problems: list[str]) -> str | None:
     if not rows:
         problems.append(f"table {table}: has no primary key (tables without one are not supported yet)")
         return None
-    names, types = rows[0]
-    if len(names) != 1:
-        problems.append(f"table {table}: composite primary key {tuple(names)} is not supported yet")
-        return None
-    if types[0] not in INTEGER_KEY_TYPES:
-        problems.append(f"table {table}: primary key {names[0]} has type {types[0]}; only smallint/integer/"
-                        f"bigint keys are supported yet")
-        return None
-    return names[0]
+    names, _types = rows[0]
+    # Any key made of supported column types works (decisions 44, 45): one integer column is
+    # chunked by key ranges, one uuid column by its leading bits, anything else by a hash of the key.
+    # (The columns' types themselves are checked with all other columns.)
+    return tuple(names)
 
 
 def _capture_constraints(conn, oid: int, table: str, ns: int, problems: list[str]) -> list[Constraint]:

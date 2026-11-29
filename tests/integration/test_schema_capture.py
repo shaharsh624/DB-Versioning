@@ -124,7 +124,7 @@ def test_capture_contents(rich_db):
         ("smallint", 500, 900, 600, 7, 2, True)
     staff = s.tables["staff"]
     assert [c.name for c in staff.columns][:3] == ["id", "Full Name", "dept_id"]   # dropped column gone, order kept
-    assert staff.pk == "id" and staff.columns[0].identity == "always"
+    assert staff.pk == ("id",) and staff.key_kind == "int" and staff.columns[0].identity == "always"
     assert s.tables["Order Items"].columns[0].identity == "by default"
     assert {i.name for i in staff.indexes} == {"staff_lower_email", "staff_name_desc", "staff_doc", "staff_hash",
                                                "staff_pct"}          # constraint-owned indexes excluded
@@ -198,23 +198,26 @@ def test_missing_schema(create_database):
 
 REFUSED = [
     ("CREATE TABLE t (a int)", "has no primary key"),
-    ("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))", "composite primary key"),
-    ("CREATE TABLE t (a text PRIMARY KEY)", "only smallint/integer/bigint"),
-    ("CREATE TABLE t (a uuid PRIMARY KEY)", "only smallint/integer/bigint"),
-    ("CREATE TABLE t (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM t", "views are not supported"),
-    ("CREATE TABLE t (id int PRIMARY KEY); CREATE MATERIALIZED VIEW v AS SELECT * FROM t", "materialized view"),
-    ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "function f()"),
-    ("CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1'", "procedure p()"),
+    ("CREATE AGGREGATE agg(int) (sfunc = int4pl, stype = int)", "aggregate agg(integer)"),
+    ("CREATE TABLE t (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM t; ALTER VIEW v ALTER id SET DEFAULT 1",
+     "column defaults on a view"),
+    ("CREATE FUNCTION one() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;"
+     "CREATE TABLE t (id int PRIMARY KEY DEFAULT one())", "BEGIN ATOMIC"),
+    ("CREATE SCHEMA aux; CREATE TABLE aux.p (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM aux.p",
+     "outside schema"),
+    ("CREATE TABLE t (id int PRIMARY KEY); CREATE MATERIALIZED VIEW mv WITH (fillfactor = 70) AS SELECT * FROM t",
+     "materialized view mv: storage parameters"),
     ("CREATE SCHEMA aux; CREATE FUNCTION aux.trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';"
      "CREATE TABLE t (id int PRIMARY KEY); CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION aux.trg()",
-     "trigger tg"),
-    ("CREATE DOMAIN pos AS int CHECK (VALUE > 0); CREATE TABLE t (id int PRIMARY KEY, p pos)", "domain"),
+     "depends on function aux.trg()"),
+    ("CREATE TYPE pair AS (a int, b int); CREATE DOMAIN dp AS pair", "domain dp: its base type"),
+    ("CREATE DOMAIN dv AS int; ALTER DOMAIN dv ADD CONSTRAINT pos CHECK (VALUE > 0) NOT VALID", "NOT VALID"),
+    ('CREATE DOMAIN dc AS text COLLATE "C"', "domain dc: a non-default collation"),
     ("CREATE TYPE pair AS (a int, b int)", "composite type"),
     ("CREATE TYPE r AS RANGE (subtype = int4)", "range type r"),
-    ("CREATE TABLE t (id int PRIMARY KEY, r int4range)", "range type int4range"),
+    ("CREATE TYPE r AS RANGE (subtype = int4); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),
+    ("CREATE TYPE pair AS (a int, b int); CREATE TABLE t (id int PRIMARY KEY, p pair)", "composite type pair"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE RULE nope AS ON DELETE TO t DO INSTEAD NOTHING", "rule nope"),
-    ("CREATE TABLE t (id int PRIMARY KEY); ALTER TABLE t ENABLE ROW LEVEL SECURITY", "row-level security"),
-    ("CREATE TABLE t (id int PRIMARY KEY); CREATE POLICY pol ON t USING (true)", "policy pol"),
     ("CREATE TABLE t (id int, PRIMARY KEY (id)) PARTITION BY RANGE (id)", "partitioned table"),
     ("CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (x int) INHERITS (p)", "partitioning/inheritance"),
     ("CREATE UNLOGGED TABLE t (id int PRIMARY KEY)", "UNLOGGED"),
@@ -226,8 +229,8 @@ REFUSED = [
     ("CREATE TABLE t (id int PRIMARY KEY, n int); ALTER TABLE t ADD CHECK (n > 0) NOT VALID", "NOT VALID"),
     ("CREATE SCHEMA other; CREATE TABLE other.p (id int PRIMARY KEY);"
      "CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES other.p)", "references p in another schema"),
-    ("CREATE TABLE t (id int PRIMARY KEY, m money)", "money"),
-    ("CREATE TABLE t (id int PRIMARY KEY, x xml)", "type xml"),
+    ("CREATE TABLE t (id int PRIMARY KEY, v tsvector)", "type tsvector"),
+    ("CREATE TABLE t (id int PRIMARY KEY, p point)", "type point"),
     ("CREATE SCHEMA other; CREATE TYPE other.e AS ENUM ('a'); CREATE TABLE t (id int PRIMARY KEY, e other.e)",
      "defined in another schema"),
     ("CREATE SCHEMA other; CREATE SEQUENCE other.s; CREATE TABLE t (id int PRIMARY KEY DEFAULT nextval('other.s'))",
@@ -260,21 +263,19 @@ def test_invalid_index_is_refused(create_database):
 
 def test_every_problem_is_reported_at_once(create_database):
     with connect(create_database()) as c:
-        c.execute("CREATE TABLE a (x int); CREATE TABLE b (id int PRIMARY KEY, m money);"
-                  "CREATE VIEW v AS SELECT 1")
+        c.execute("CREATE TABLE a (x int); CREATE TABLE b (id int PRIMARY KEY, m tsvector);"
+                  "CREATE TYPE pair AS (a int, b int)")
         c.commit()
         with pytest.raises(UnsupportedSchemaError) as exc:
             capture_schema(c)
     text = str(exc.value)
-    assert "table a: has no primary key" in text and "money" in text and "v: views" in text
+    assert "table a: has no primary key" in text and "tsvector" in text and "pair: composite" in text
     assert len(exc.value.problems) == 3
 
 
 # -- warnings -------------------------------------------------------------------
 
 @pytest.mark.parametrize("ddl, message", [
-    ("COMMENT ON TABLE t IS 'hi'", "table t: its comment"),
-    ("COMMENT ON COLUMN t.s IS 'hi'", "column t.s: its comment"),
     ("GRANT SELECT ON t TO PUBLIC", "table t: GRANTs"),
     ("GRANT SELECT (s) ON t TO PUBLIC", "column t.s: column GRANTs"),
     ("ALTER TABLE t REPLICA IDENTITY FULL", "REPLICA IDENTITY"),
@@ -342,3 +343,16 @@ def test_a_foreign_table_is_refused(create_database, superuser_dsn):
     with connect(dsn) as c, pytest.raises(UnsupportedSchemaError) as exc:
         capture_schema(c)
     assert any("ft: foreign tables are not supported" in p for p in exc.value.problems), exc.value.problems
+
+
+def test_any_primary_key_of_supported_types_is_accepted(create_database):
+    """Decisions 44-45: uuid and other/composite keys are versioned (chunked by key bits or a hash)."""
+    with connect(create_database()) as c:
+        c.execute("CREATE TABLE u (id uuid PRIMARY KEY, v text); CREATE TABLE t (code text PRIMARY KEY);"
+                  "CREATE TABLE ab (a int, b date, PRIMARY KEY (b, a)); CREATE TABLE i (id bigint PRIMARY KEY)")
+        c.commit()
+        s = capture_schema(c).schema
+    assert {n: (t.pk, t.key_kind) for n, t in s.tables.items()} == {
+        "u": (("id",), "uuid"), "t": (("code",), "hash"), "ab": (("b", "a"), "hash"), "i": (("id",), "int")}
+    again = decode_schema(encode_schema(s))
+    assert again == s and '"pk":["b","a"]' in encode_schema(s).decode() and '"pk":"id"' in encode_schema(s).decode()
