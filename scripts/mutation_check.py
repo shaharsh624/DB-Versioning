@@ -470,6 +470,14 @@ MUTANTS = [
      'if hints is not None and k in hints and hints[k] != u:',
      'if False:',
      'tests/integration/test_keys_merge.py::test_the_same_natural_key_created_on_both_branches_is_a_conflict'),
+    ('p4c types: key text by cast instead of the output function', 'pgv/core/keys.py',
+     'sql.SQL("format(\'%s\', {})").format(sql.Identifier(col))',
+     'sql.SQL("{}::text").format(sql.Identifier(col))',
+     'tests/integration/test_types.py::test_new_types_as_primary_keys'),
+    ('p4c types: lc_monetary not pinned', 'pgv/postgres/connection.py',
+     '    "lc_monetary": "C",',
+     '',
+     'tests/integration/test_types.py::test_money_is_read_under_a_pinned_currency_locale'),
 ]
 
 if ARGS.only:

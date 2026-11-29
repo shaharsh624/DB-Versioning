@@ -41,7 +41,7 @@ from pgv.core.canonical import (
 )
 from pgv.errors import ManifestFormatError, UnsupportedSchemaError
 from pgv.postgres.connection import ensure_pinned
-from pgv.postgres.serialization import SUPPORTED_BASE_TYPES
+from pgv.postgres.serialization import SUPPORTED_BASE_TYPES, SUPPORTED_RANGE_TYPES
 
 SCHEMA_FORMAT = "pgv-schema/1"
 INTEGER_KEY_TYPES = {"int2": "smallint", "int4": "integer", "int8": "bigint"}
@@ -438,7 +438,8 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
             if nsp != ns:
                 problems.append(f"{where}: enum type {type_sql} is defined in another schema")
                 ok = False
-        elif not (kind == "b" and nsp == pg_catalog and name in SUPPORTED_BASE_TYPES):
+        elif not (nsp == pg_catalog and ((kind == "b" and name in SUPPORTED_BASE_TYPES)
+                                         or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES))):
             what = {"d": "domain", "c": "composite type", "r": "range type", "m": "multirange type",
                     "p": "pseudo-type"}.get(kind or "", "type")
             problems.append(f"{where}: {what} {type_sql} is not supported")

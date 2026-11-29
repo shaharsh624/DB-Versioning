@@ -178,8 +178,8 @@ def test_null_and_empty_string_and_backslash_n_are_all_different(create_database
 
 
 @pytest.mark.parametrize("ddl, column", [
-    ("price money", "price"),
-    ("v int4range", "v"),
+    ("doc tsvector", "doc"),
+    ("v point", "v"),
     ("v positive_int", "v"),
     ("v pair", "v"),
     ("v int GENERATED ALWAYS AS (id * 2) STORED", "v"),

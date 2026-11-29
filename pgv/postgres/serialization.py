@@ -31,6 +31,16 @@ SUPPORTED_BASE_TYPES = frozenset({
     "int2", "int4", "int8", "numeric", "float4", "float8", "bool",
     "text", "varchar", "bpchar", "uuid", "bytea", "json", "jsonb",
     "date", "time", "timetz", "timestamp", "timestamptz", "interval",
+    # Phase 4c (decision 48), each checked by an exact round-trip test:
+    "inet", "cidr", "macaddr", "macaddr8", "bit", "varbit", "xml", "money",
+})
+
+# PostgreSQL's built-in range and multirange types: their text form is built from the
+# element type's text form, and every element type here is supported above.
+SUPPORTED_RANGE_TYPES = frozenset({
+    "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange",
+    "int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange",
+    "tstzmultirange",
 })
 
 _KIND_NAMES = {"d": "domain", "c": "composite", "r": "range", "m": "multirange",
@@ -38,7 +48,8 @@ _KIND_NAMES = {"d": "domain", "c": "composite", "r": "range", "m": "multirange",
 
 
 def _scalar_ok(type_name: str | None, kind: str | None) -> bool:
-    return kind == "e" or (kind == "b" and type_name in SUPPORTED_BASE_TYPES)
+    return kind == "e" or (kind == "b" and type_name in SUPPORTED_BASE_TYPES) \
+        or (kind in ("r", "m") and type_name in SUPPORTED_RANGE_TYPES)
 
 
 def check_supported(schema: str, table: str, columns: Sequence[ColumnInfo]) -> None:

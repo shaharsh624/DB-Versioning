@@ -208,7 +208,8 @@ REFUSED = [
     ("CREATE DOMAIN pos AS int CHECK (VALUE > 0); CREATE TABLE t (id int PRIMARY KEY, p pos)", "domain"),
     ("CREATE TYPE pair AS (a int, b int)", "composite type"),
     ("CREATE TYPE r AS RANGE (subtype = int4)", "range type r"),
-    ("CREATE TABLE t (id int PRIMARY KEY, r int4range)", "range type int4range"),
+    ("CREATE TYPE r AS RANGE (subtype = int4); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),
+    ("CREATE TYPE pair AS (a int, b int); CREATE TABLE t (id int PRIMARY KEY, p pair)", "composite type pair"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE RULE nope AS ON DELETE TO t DO INSTEAD NOTHING", "rule nope"),
     ("CREATE TABLE t (id int PRIMARY KEY); ALTER TABLE t ENABLE ROW LEVEL SECURITY", "row-level security"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE POLICY pol ON t USING (true)", "policy pol"),
@@ -223,8 +224,8 @@ REFUSED = [
     ("CREATE TABLE t (id int PRIMARY KEY, n int); ALTER TABLE t ADD CHECK (n > 0) NOT VALID", "NOT VALID"),
     ("CREATE SCHEMA other; CREATE TABLE other.p (id int PRIMARY KEY);"
      "CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES other.p)", "references p in another schema"),
-    ("CREATE TABLE t (id int PRIMARY KEY, m money)", "money"),
-    ("CREATE TABLE t (id int PRIMARY KEY, x xml)", "type xml"),
+    ("CREATE TABLE t (id int PRIMARY KEY, v tsvector)", "type tsvector"),
+    ("CREATE TABLE t (id int PRIMARY KEY, p point)", "type point"),
     ("CREATE SCHEMA other; CREATE TYPE other.e AS ENUM ('a'); CREATE TABLE t (id int PRIMARY KEY, e other.e)",
      "defined in another schema"),
     ("CREATE SCHEMA other; CREATE SEQUENCE other.s; CREATE TABLE t (id int PRIMARY KEY DEFAULT nextval('other.s'))",
@@ -257,13 +258,13 @@ def test_invalid_index_is_refused(create_database):
 
 def test_every_problem_is_reported_at_once(create_database):
     with connect(create_database()) as c:
-        c.execute("CREATE TABLE a (x int); CREATE TABLE b (id int PRIMARY KEY, m money);"
+        c.execute("CREATE TABLE a (x int); CREATE TABLE b (id int PRIMARY KEY, m tsvector);"
                   "CREATE VIEW v AS SELECT 1")
         c.commit()
         with pytest.raises(UnsupportedSchemaError) as exc:
             capture_schema(c)
     text = str(exc.value)
-    assert "table a: has no primary key" in text and "money" in text and "v: views" in text
+    assert "table a: has no primary key" in text and "tsvector" in text and "v: views" in text
     assert len(exc.value.problems) == 3
 
 
