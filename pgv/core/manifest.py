@@ -24,11 +24,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from pgv.core.canonical import (
-    canonical_json, parse_canonical, req_hash, req_int, req_str, require_fields,
+    canonical_json, parse_canonical, req_hash, req_int, req_list, req_str, require_fields,
 )
 from pgv.errors import ManifestFormatError
 
-MANIFEST_FORMAT = "pgv-manifest/1"
+MANIFEST_FORMAT = "pgv-manifest/1"     # every table keyed by one integer column (byte-identical to Phase 1)
+MANIFEST_FORMAT_2 = "pgv-manifest/2"   # some table has a uuid / hash / composite key (Phase 4c)
+KEY_KINDS = ("int", "uuid", "hash")
 COMMIT_FORMAT = "pgv-commit/1"
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
@@ -44,25 +46,37 @@ class ChunkRef:
 
 @dataclass(frozen=True)
 class TableEntry:
-    pk: str                          # the single integer primary-key column
+    pk: tuple[str, ...]              # primary-key columns in key order (a plain str is accepted for one)
     columns: tuple[str, ...]         # COPY column order
-    width: int | None                # key-range width; None until the table first has rows
+    width: int | None                # int keys: range width; uuid/hash keys: bucket bits; None until rows exist
     rows: int
-    digest: str                      # SHA-256 of all COPY lines in key order
+    digest: str                      # SHA-256 of all COPY lines in chunk order
     chunks: tuple[ChunkRef, ...]
+    key_kind: str = "int"            # int | uuid | hash (pgv/core/keys.py)
 
     def __post_init__(self) -> None:
+        if isinstance(self.pk, str):
+            object.__setattr__(self, "pk", (self.pk,))
         if not self.columns or len(set(self.columns)) != len(self.columns):
             raise ManifestFormatError(f"columns must be non-empty and unique: {self.columns}")
-        if self.pk not in self.columns:
-            raise ManifestFormatError(f"primary key {self.pk!r} is not one of the columns")
+        if not self.pk or not set(self.pk) <= set(self.columns):
+            raise ManifestFormatError(f"primary key {self.pk!r} is not made of the columns")
+        if self.key_kind not in KEY_KINDS:
+            raise ManifestFormatError(f"unknown key kind {self.key_kind!r}")
+        if self.key_kind in ("int", "uuid") and len(self.pk) != 1:
+            raise ManifestFormatError(f"a {self.key_kind} key has exactly one column")
         req_hash(self.digest, "table digest")
         req_int(self.rows, "table rows", 0)
         if self.width is None:
             if self.rows or self.chunks:
                 raise ManifestFormatError("a table with rows must have a key-range width")
-        else:
+        elif self.key_kind == "int":
             req_int(self.width, "width", 1)
+        else:
+            req_int(self.width, "bucket bits", 0)
+            if self.width > 24:
+                raise ManifestFormatError(f"bucket bits {self.width} out of range (0-24)")
+
         prev = None
         for c in self.chunks:
             req_int(c.bucket, "bucket")
@@ -73,6 +87,15 @@ class TableEntry:
             prev = c.bucket
         if sum(c.rows for c in self.chunks) != self.rows:
             raise ManifestFormatError(f"chunk rows add up to {sum(c.rows for c in self.chunks)}, table says {self.rows}")
+
+    @property
+    def simple(self) -> bool:
+        """Keyed by one integer column: written exactly as in Phase 1."""
+        return self.key_kind == "int" and len(self.pk) == 1
+
+    def key_spec(self):
+        from pgv.core.keys import KeySpec
+        return KeySpec(self.key_kind, self.pk, self.width if self.width is not None else 0)
 
 
 @dataclass(frozen=True)
@@ -102,12 +125,18 @@ class Manifest:
 
 
 def encode_manifest(m: Manifest) -> bytes:
+    v2 = not all(t.simple for t in m.tables.values())
+
+    def table(t: TableEntry) -> dict:
+        out = {"pk": t.pk[0] if len(t.pk) == 1 else list(t.pk), "columns": list(t.columns), "width": t.width,
+               "rows": t.rows, "digest": t.digest, "chunks": [[c.bucket, c.hash, c.rows] for c in t.chunks]}
+        if v2:
+            out["key"] = t.key_kind
+        return out
     return canonical_json({
-        "format": MANIFEST_FORMAT,
+        "format": MANIFEST_FORMAT_2 if v2 else MANIFEST_FORMAT,
         "schema": m.schema,
-        "tables": {name: {"pk": t.pk, "columns": list(t.columns), "width": t.width, "rows": t.rows,
-                          "digest": t.digest, "chunks": [[c.bucket, c.hash, c.rows] for c in t.chunks]}
-                   for name, t in m.tables.items()},
+        "tables": {name: table(t) for name, t in m.tables.items()},
         "sequences": {name: [s.last_value, s.is_called] for name, s in m.sequences.items()},
     })
 
@@ -115,15 +144,18 @@ def encode_manifest(m: Manifest) -> bytes:
 def decode_manifest(blob: bytes) -> Manifest:
     d = parse_canonical(blob, "manifest")
     require_fields(d, {"format", "schema", "tables", "sequences"}, "manifest")
-    if d["format"] != MANIFEST_FORMAT:
-        raise ManifestFormatError(f"unsupported manifest format {d['format']!r} (this pgv reads {MANIFEST_FORMAT})")
+    if d["format"] not in (MANIFEST_FORMAT, MANIFEST_FORMAT_2):
+        raise ManifestFormatError(f"unsupported manifest format {d['format']!r} (this pgv reads "
+                                  f"{MANIFEST_FORMAT} and {MANIFEST_FORMAT_2})")
+    v2 = d["format"] == MANIFEST_FORMAT_2
     if not isinstance(d["tables"], dict) or not isinstance(d["sequences"], dict):
         raise ManifestFormatError("manifest tables/sequences must be objects")
     tables: dict[str, TableEntry] = {}
     for name, t in d["tables"].items():
         if not isinstance(t, dict):
             raise ManifestFormatError(f"table {name!r} must be an object")
-        require_fields(t, {"pk", "columns", "width", "rows", "digest", "chunks"}, f"table {name!r}")
+        require_fields(t, {"pk", "columns", "width", "rows", "digest", "chunks"} | ({"key"} if v2 else set()),
+                       f"table {name!r}")
         if not isinstance(t["columns"], list) or not isinstance(t["chunks"], list):
             raise ManifestFormatError(f"table {name!r}: columns and chunks must be lists")
         chunks = []
@@ -131,9 +163,12 @@ def decode_manifest(blob: bytes) -> Manifest:
             if not (isinstance(c, list) and len(c) == 3):
                 raise ManifestFormatError(f"table {name!r}: chunk entry {c!r} must be [bucket, hash, rows]")
             chunks.append(ChunkRef(c[0], c[1], c[2]))
-        tables[name] = TableEntry(req_str(t["pk"], "pk"), tuple(req_str(c, "column") for c in t["columns"]),
+        pk = (req_str(t["pk"], "pk"),) if isinstance(t["pk"], str) else             tuple(req_str(x, "pk column") for x in req_list(t["pk"], "pk"))
+        if isinstance(t["pk"], list) and len(pk) < 2:
+            raise ManifestFormatError(f"table {name!r}: a one-column primary key is written as a string")
+        tables[name] = TableEntry(pk, tuple(req_str(c, "column") for c in t["columns"]),
                                   None if t["width"] is None else req_int(t["width"], "width"),
-                                  t["rows"], t["digest"], tuple(chunks))
+                                  t["rows"], t["digest"], tuple(chunks), req_str(t["key"], "key") if v2 else "int")
     seqs: dict[str, SequenceState] = {}
     for name, s in d["sequences"].items():
         if not (isinstance(s, list) and len(s) == 2):

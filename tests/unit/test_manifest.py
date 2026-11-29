@@ -89,7 +89,7 @@ def test_root_commit_has_no_parents():
     (dict(chunks=(ChunkRef(0, "nothex", 5),)), "chunk hash"),
     (dict(width=None), "must have a key-range width"),
     (dict(width=0), "width must be >= 1"),
-    (dict(pk="nope"), "not one of the columns"),
+    (dict(pk="nope"), "not made of the columns"),
     (dict(columns=("id", "id")), "unique"),
     (dict(digest="x"), "table digest"),
 ])
@@ -118,7 +118,7 @@ def _tamper(blob: bytes, fn) -> bytes:
 
 
 @pytest.mark.parametrize("fn, msg", [
-    (lambda d: d.update(format="pgv-manifest/2"), "unsupported manifest format"),
+    (lambda d: d.update(format="pgv-manifest/9"), "unsupported manifest format"),
     (lambda d: d.update(extra=1), "unexpected fields"),
     (lambda d: d.pop("sequences"), "missing fields"),
     (lambda d: d["tables"]["public.staff"].update(rows="5"), "integer"),

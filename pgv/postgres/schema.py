@@ -45,6 +45,7 @@ from pgv.postgres.serialization import SUPPORTED_BASE_TYPES
 
 SCHEMA_FORMAT = "pgv-schema/1"
 INTEGER_KEY_TYPES = {"int2": "smallint", "int4": "integer", "int8": "bigint"}
+_TYPE_KIND_NAME = {"smallint": "int2", "integer": "int4", "bigint": "int8", "uuid": "uuid"}
 SEQUENCE_TYPES = frozenset(INTEGER_KEY_TYPES.values())
 CONSTRAINT_KINDS = ("p", "u", "x", "c", "f")          # restore order inside post-data
 IDENTITY_KINDS = {"a": "always", "d": "by default"}
@@ -78,9 +79,24 @@ class Index:
 class Table:
     name: str
     columns: tuple[Column, ...]   # in table order (attnum)
-    pk: str                       # the single integer primary-key column
+    pk: tuple[str, ...]           # primary-key columns in key order (a plain str is accepted for one)
     constraints: tuple[Constraint, ...]
     indexes: tuple[Index, ...]    # indexes that do NOT belong to a constraint
+
+    def __post_init__(self) -> None:
+        if isinstance(self.pk, str):
+            object.__setattr__(self, "pk", (self.pk,))
+
+    @property
+    def key_kind(self) -> str:
+        """int | uuid | hash: how rows are identified and chunked (pgv/core/keys.py)."""
+        types = {c.name: c.type for c in self.columns}
+        names = tuple(_TYPE_KIND_NAME.get(types[k], types[k]) for k in self.pk)
+        if len(names) == 1 and names[0] in ("int2", "int4", "int8"):
+            return "int"
+        if names == ("uuid",):
+            return "uuid"
+        return "hash"
 
 
 @dataclass(frozen=True)
@@ -125,7 +141,7 @@ def encode_schema(s: Schema) -> bytes:
                           "max": q.max_value, "cache": q.cache, "cycle": q.cycle,
                           "owned_by": list(q.owned_by) if q.owned_by else None, "identity": q.identity}
                       for n, q in s.sequences.items()},
-        "tables": {n: {"pk": t.pk,
+        "tables": {n: {"pk": t.pk[0] if len(t.pk) == 1 else list(t.pk),
                        "columns": [{"name": c.name, "type": c.type, "not_null": c.not_null, "default": c.default,
                                     "identity": c.identity} for c in t.columns],
                        "constraints": [{"name": c.name, "kind": c.kind, "definition": c.definition}
@@ -182,9 +198,12 @@ def decode_schema(blob: bytes) -> Schema:
         idx = [Index(req_str(i["name"], "index name"), req_str(i["definition"], "index definition"))
                for i in (require_fields(i, {"name", "definition"}, f"index of {n}")
                          for i in req_list(t["indexes"], f"table {n} indexes"))]
-        pk = req_str(t["pk"], "pk")
-        if pk not in {c.name for c in cols}:
-            raise ManifestFormatError(f"table {n}: primary key {pk!r} is not a column")
+        pk_raw = t["pk"]
+        pk = (req_str(pk_raw, "pk"),) if isinstance(pk_raw, str) else             tuple(req_str(x, "pk column") for x in req_list(pk_raw, "pk"))
+        if not pk or len(pk) == 1 and isinstance(pk_raw, list):
+            raise ManifestFormatError(f"table {n}: a one-column primary key is written as a string")
+        if not set(pk) <= {c.name for c in cols}:
+            raise ManifestFormatError(f"table {n}: primary key {pk!r} is not made of its columns")
         tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx))
     return Schema(req_str(d["name"], "schema name"), enums, seqs, tables)
 
@@ -442,7 +461,7 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
     return cols if ok else None
 
 
-def _primary_key(conn, oid: int, table: str, problems: list[str]) -> str | None:
+def _primary_key(conn, oid: int, table: str, problems: list[str]) -> tuple[str, ...] | None:
     rows = conn.execute("""
         SELECT array_agg(a.attname::text ORDER BY k.ord), array_agg(t.typname::text ORDER BY k.ord)
         FROM pg_constraint con
@@ -453,15 +472,11 @@ def _primary_key(conn, oid: int, table: str, problems: list[str]) -> str | None:
     if not rows:
         problems.append(f"table {table}: has no primary key (tables without one are not supported yet)")
         return None
-    names, types = rows[0]
-    if len(names) != 1:
-        problems.append(f"table {table}: composite primary key {tuple(names)} is not supported yet")
-        return None
-    if types[0] not in INTEGER_KEY_TYPES:
-        problems.append(f"table {table}: primary key {names[0]} has type {types[0]}; only smallint/integer/"
-                        f"bigint keys are supported yet")
-        return None
-    return names[0]
+    names, _types = rows[0]
+    # Any key made of supported column types works (decisions 44, 45): one integer column is
+    # chunked by key ranges, one uuid column by its leading bits, anything else by a hash of the key.
+    # (The columns' types themselves are checked with all other columns.)
+    return tuple(names)
 
 
 def _capture_constraints(conn, oid: int, table: str, ns: int, problems: list[str]) -> list[Constraint]:

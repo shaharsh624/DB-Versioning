@@ -124,7 +124,7 @@ def test_capture_contents(rich_db):
         ("smallint", 500, 900, 600, 7, 2, True)
     staff = s.tables["staff"]
     assert [c.name for c in staff.columns][:3] == ["id", "Full Name", "dept_id"]   # dropped column gone, order kept
-    assert staff.pk == "id" and staff.columns[0].identity == "always"
+    assert staff.pk == ("id",) and staff.key_kind == "int" and staff.columns[0].identity == "always"
     assert s.tables["Order Items"].columns[0].identity == "by default"
     assert {i.name for i in staff.indexes} == {"staff_lower_email", "staff_name_desc", "staff_doc", "staff_hash",
                                                "staff_pct"}          # constraint-owned indexes excluded
@@ -198,9 +198,6 @@ def test_missing_schema(create_database):
 
 REFUSED = [
     ("CREATE TABLE t (a int)", "has no primary key"),
-    ("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))", "composite primary key"),
-    ("CREATE TABLE t (a text PRIMARY KEY)", "only smallint/integer/bigint"),
-    ("CREATE TABLE t (a uuid PRIMARY KEY)", "only smallint/integer/bigint"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM t", "views are not supported"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE MATERIALIZED VIEW v AS SELECT * FROM t", "materialized view"),
     ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "function f()"),
@@ -342,3 +339,16 @@ def test_a_foreign_table_is_refused(create_database, superuser_dsn):
     with connect(dsn) as c, pytest.raises(UnsupportedSchemaError) as exc:
         capture_schema(c)
     assert any("ft: foreign tables are not supported" in p for p in exc.value.problems), exc.value.problems
+
+
+def test_any_primary_key_of_supported_types_is_accepted(create_database):
+    """Decisions 44-45: uuid and other/composite keys are versioned (chunked by key bits or a hash)."""
+    with connect(create_database()) as c:
+        c.execute("CREATE TABLE u (id uuid PRIMARY KEY, v text); CREATE TABLE t (code text PRIMARY KEY);"
+                  "CREATE TABLE ab (a int, b date, PRIMARY KEY (b, a)); CREATE TABLE i (id bigint PRIMARY KEY)")
+        c.commit()
+        s = capture_schema(c).schema
+    assert {n: (t.pk, t.key_kind) for n, t in s.tables.items()} == {
+        "u": (("id",), "uuid"), "t": (("code",), "hash"), "ab": (("b", "a"), "hash"), "i": (("id",), "int")}
+    again = decode_schema(encode_schema(s))
+    assert again == s and '"pk":["b","a"]' in encode_schema(s).decode() and '"pk":"id"' in encode_schema(s).decode()
