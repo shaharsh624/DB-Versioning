@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 
+from pgv.postgres.objects import KINDS
 from pgv.postgres.schema import Column, Schema, Sequence, Table
 
 RENAME_NOTE = ("renames cannot be detected from two snapshots: a renamed table or column "
@@ -74,6 +75,11 @@ def _table_changes(a: Table, b: Table, out: list[SchemaChange]) -> None:
            lambda x, y: "" if x.definition == y.definition else f"{x.definition} -> {y.definition}")
 
 
+def _domain_text(d) -> str:
+    return " ".join([d.base_type] + ([f"DEFAULT {d.default}"] if d.default else []) + (["NOT NULL"] if d.not_null
+                    else []) + [f"{n} {c}" for n, c in d.checks])
+
+
 def schema_diff(old: Schema, new: Schema) -> list[SchemaChange]:
     """Every difference from `old` to `new`, sorted, deterministic."""
     out: list[SchemaChange] = []
@@ -81,7 +87,13 @@ def schema_diff(old: Schema, new: Schema) -> list[SchemaChange]:
         out.append(SchemaChange("schema", old.name, "changed", f"name {old.name!r} -> {new.name!r}"))
     _keyed(old.enums, new.enums, "enum", "", out,
            lambda a, b: "" if a == b else f"labels {list(a)} -> {list(b)}")
+    _keyed(old.domains, new.domains, "domain", "", out,
+           lambda a, b: "" if a == b else f"{_domain_text(a)} -> {_domain_text(b)}")
     _keyed(old.sequences, new.sequences, "sequence", "", out, _seq_detail)
+    for kind in KINDS:                       # functions, views, triggers...: compared as whole definitions
+        _keyed({o.name: o for o in old.objects.values() if o.kind == kind},
+               {o.name: o for o in new.objects.values() if o.kind == kind}, kind, "", out,
+               lambda a, b: "" if a == b else "definition changed")
     for name in sorted(set(old.tables) - set(new.tables)):
         out.append(SchemaChange("table", name, "removed"))
     for name in sorted(set(new.tables) - set(old.tables)):

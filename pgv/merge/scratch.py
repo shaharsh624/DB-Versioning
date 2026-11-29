@@ -49,11 +49,15 @@ def build(plan: MergePlan, conn: psycopg.Connection) -> list[MergeConflict]:
             for stmt in pre_data(schema):
                 conn.execute(stmt)
             for q in plan.tables:
-                for cols, rows in plan.batches(q):
-                    with conn.cursor() as cur, cur.copy(sql.SQL("COPY {} ({}) FROM STDIN").format(
-                            sql.Identifier(*q.split(".", 1)), sql.SQL(", ").join(map(sql.Identifier, cols)))) as cp:
-                        for _, _, line in rows:
-                            cp.write(line)
+                try:
+                    with conn.transaction():   # a savepoint: a DOMAIN rule is checked while loading
+                        _load(plan, q, conn)
+                except psycopg.errors.IntegrityError as exc:
+                    conflicts.append(MergeConflict(
+                        "constraint", q, None, f"domain rule {exc.diag.constraint_name or '?'} fails on the merged "
+                        f"data ({exc.sqlstate}: {exc.diag.message_primary})"))
+            if conflicts:
+                raise _Abort()
             conflicts = check_constraints(plan, conn)
             if conflicts:
                 raise _Abort()
@@ -74,6 +78,14 @@ def build(plan: MergePlan, conn: psycopg.Connection) -> list[MergeConflict]:
     return conflicts
 
 
+def _load(plan: MergePlan, q: str, conn: psycopg.Connection) -> None:
+    for cols, rows in plan.batches(q):
+        with conn.cursor() as cur, cur.copy(sql.SQL("COPY {} ({}) FROM STDIN").format(
+                sql.Identifier(*q.split(".", 1)), sql.SQL(", ").join(map(sql.Identifier, cols)))) as cp:
+            for _, _, line in rows:
+                cp.write(line)
+
+
 class _Abort(Exception):
     """Leave the transaction (rolling it back) after collecting conflicts."""
 
@@ -91,7 +103,11 @@ def check_constraints(plan: MergePlan, conn: psycopg.Connection) -> list[MergeCo
     for t in schema.tables.values():
         q = schema.qualified(t.name)
         tbl = sql.Identifier(schema.name, t.name)
-        pk = sql.Identifier(t.pk)
+        # a row is reported by its primary key, as text: (a,b) for composite keys
+        def key_of(alias: str | None = None) -> sql.Composable:
+            cols = [sql.Identifier(alias, c) if alias else sql.Identifier(c) for c in t.pk]
+            return cols[0] if len(cols) == 1 else sql.SQL("row({})::text").format(sql.SQL(", ").join(cols))
+        pk = key_of()
         for c in t.constraints:
             if c.kind in ("p", "u"):
                 m = _UNIQUE_RE.match(c.definition)
@@ -119,15 +135,22 @@ def check_constraints(plan: MergePlan, conn: psycopg.Connection) -> list[MergeCo
                 if rows:
                     out.append(MergeConflict("check failed", q, None,
                                              f"{c.name}: rows {[r[0] for r in rows]} violate {c.definition}"))
-        for col, ref in fks[q].items():
-            ref_t = schema.tables[ref.split(".", 1)[1]]
+        for fk in fks[q]:
+            ref_t = schema.tables[fk.target.split(".", 1)[1]]
+            # MATCH SIMPLE (PostgreSQL's default): a row with ANY NULL in the foreign key is not checked
+            on = sql.SQL(" AND ").join(sql.SQL("p.{} = c.{}").format(sql.Identifier(r), sql.Identifier(l))
+                                       for l, r in zip(fk.columns, ref_t.pk))
+            notnull = sql.SQL(" AND ").join(sql.SQL("c.{} IS NOT NULL").format(sql.Identifier(l)) for l in fk.columns)
+            shown = (sql.SQL("c.{}").format(sql.Identifier(fk.columns[0])) if len(fk.columns) == 1 else
+                     sql.SQL("row({})::text").format(sql.SQL(", ").join(sql.SQL("c.{}").format(sql.Identifier(l))
+                                                                         for l in fk.columns)))
             rows = conn.execute(sql.SQL(
-                "SELECT c.{pk}, c.{col} FROM {t} c LEFT JOIN {rt} p ON p.{rpk} = c.{col} "
-                "WHERE c.{col} IS NOT NULL AND p.{rpk} IS NULL ORDER BY 1 LIMIT {n}").format(
-                pk=pk, col=sql.Identifier(col), t=tbl, rt=sql.Identifier(schema.name, ref_t.name),
-                rpk=sql.Identifier(ref_t.pk), n=sql.Literal(MAX_REPORTED))).fetchall()
+                "SELECT {pk}, {shown} FROM {t} c LEFT JOIN {rt} p ON {on} "
+                "WHERE {nn} AND p.{rpk} IS NULL ORDER BY 1 LIMIT {n}").format(
+                pk=key_of("c"), shown=shown, t=tbl, rt=sql.Identifier(schema.name, ref_t.name), on=on, nn=notnull,
+                rpk=sql.Identifier(ref_t.pk[0]), n=sql.Literal(MAX_REPORTED))).fetchall()
             if rows:
                 out.append(MergeConflict("dangling reference", q, None,
-                                         f"{col}: rows {[r[0] for r in rows]} point at missing {ref} "
-                                         f"{[r[1] for r in rows]}", columns=(col,)))
+                                         f"{', '.join(fk.columns)}: rows {[r[0] for r in rows]} point at missing "
+                                         f"{fk.target} {[r[1] for r in rows]}", columns=fk.columns))
     return out

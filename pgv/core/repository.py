@@ -31,13 +31,14 @@ from uuid import UUID
 
 import psycopg
 
+from pgv.core import tracking
 from pgv.core.manifest import Commit, decode_commit, encode_commit, encode_manifest
 from pgv.core.metadata import MetadataStore, RepositoryInfo, Worktree
 from pgv.core.restorer import RestoreResult, load_commit, restore
 from pgv.core.snapshotter import DEFAULT_MAX_CHUNK_BYTES, SnapshotResult, TableStats, snapshot
 from pgv.core.status import StatusReport, status as compute_status
 from pgv.core.verify import VerifyReport, verify_commit
-from pgv.errors import BranchMovedError, NothingToCommitError, ObjectNotFoundError, RepositoryError
+from pgv.errors import BranchMovedError, NothingToCommitError, ObjectNotFoundError, PgvError, RepositoryError
 from pgv.postgres.connection import connect, consistent_read, database_identity, server_major
 from pgv.postgres.schema import capture_schema
 from pgv.storage.object_store import ObjectKind, ObjectStore, is_object_hash
@@ -109,10 +110,13 @@ class Repository:
         return self.meta.branch_head(self.id, branch)
 
     def resolve(self, ref: str) -> str:
-        """A branch name or a full commit id -> commit id."""
+        """A branch name, a remote-tracking name (origin/main) or a full commit id -> commit id."""
         head = self.meta.branch_head(self.id, ref)
         if head is not None:
             return head
+        tracked = self.meta.remote_refs(self.id).get(ref)           # "origin/main" (decision 51)
+        if tracked is not None:
+            return tracked
         if is_object_hash(ref) and self.store.exists(ref):
             return ref
         raise RepositoryError(f"{ref!r} is neither a branch of repository {self.info.name!r} nor a stored commit")
@@ -154,7 +158,8 @@ class Repository:
         with connect(source_dsn) as conn:
             pg_major = server_major(conn)
             snap: SnapshotResult = snapshot(conn, self.store, self.info.schema_name, parent_manifest,
-                                            max_chunk_bytes=max_chunk_bytes, progress=progress, timeout=timeout)
+                                            max_chunk_bytes=max_chunk_bytes, progress=progress, timeout=timeout,
+                                            parent_commit=head)
         manifest_blob = encode_manifest(snap.manifest)
         if parent_manifest is not None and manifest_blob == encode_manifest(parent_manifest) and not allow_empty:
             raise NothingToCommitError(f"nothing to commit: the database is identical to {branch} ({head[:12]})")
@@ -169,6 +174,13 @@ class Repository:
         if before_publish is not None:
             before_publish()                       # test hook: simulate a crash or a racing writer here
         self.meta.publish(self.id, c.hash, commit, branch, expected=head, worktree=worktree)
+        if snap.track_log is not None:                 # published: the log restarts from this commit
+            try:
+                with connect(source_dsn) as conn:
+                    tracking.consume(conn, snap.track_log, c.hash, snap.schema)
+            except (psycopg.Error, PgvError) as exc:
+                snap.warnings.append(f"the commit is published, but the identity-tracking log could not be "
+                                     f"cleared ({type(exc).__name__}); the next commit will compare identities")
         return CommitResult(c.hash, head, branch, snap.warnings, snap.tables,
                             snap.objects_written + int(m.created) + int(c.created),
                             snap.bytes_written + m.stored_bytes + c.stored_bytes)

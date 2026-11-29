@@ -62,7 +62,7 @@ class Side:
 @dataclass(frozen=True)
 class Row:
     uuid: UUID
-    key: int
+    key: int | bytes                     # int keys, or the canonical key text (uuid / hash keys)
     values: dict[str, Value] | None      # None in stat mode
 
 
@@ -163,7 +163,7 @@ def diff(old: Side, new: Side, *, tables: set[str] | None = None, limit: int = D
 
 
 def _groups(ea: TableEntry, eb: TableEntry, da: list[ChunkRef], db: list[ChunkRef]):
-    if ea.width is not None and ea.width == eb.width:
+    if ea.width is not None and ea.width == eb.width and ea.key_kind == eb.key_kind and ea.pk == eb.pk:
         by_a = {c.bucket: c for c in da}
         by_b = {c.bucket: c for c in db}
         for bucket in sorted(set(by_a) | set(by_b)):

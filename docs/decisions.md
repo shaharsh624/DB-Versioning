@@ -48,3 +48,12 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 41 | Tests run as a non-superuser role (LOGIN, CREATEDB); an admin connection only for setup that needs it | Approved (Phase 4) |
 | 42 | Benchmarks at 1M and 10M rows for every command; optimisations proposed one by one from the numbers | Approved (Phase 4) |
 | 43 | `pgv rechunk TABLE` (explicit one-table rewrite with a new width) only if 4b shows the need | Approved (Phase 4) |
+| 44 | Native UUID keys: the key is the record identity. **Amended 2026-11-29 (user approved):** chunked by KEY RANGES on the UUID's 128-bit value (width fixed at the first commit, like integers), not by its first 32 bits, which put every time-ordered (v7) UUID of several years into one chunk | Approved (Phase 4c-e), amended |
+| 45 | Other and composite keys: record UUIDs as for integers; buckets by MD5 of the key's COPY text (PostgreSQL computes it for streaming, Python for lookups); in-chunk order by key bytes; chunk format PGC2 (PGC1 still read) | Approved (Phase 4c-e) |
+| 46 | Merge: only integer keys with a sequence are renumbered; UUID keys compared as the same record; other keys created on both branches are a conflict (`--prefer` resolves) | Approved (Phase 4c-e) |
+| 47 | Tables without a primary key stay refused | Approved (Phase 4c-e) |
+| 48 | New types (network, bit strings, xml, ranges/multiranges, money with lc_monetary pinned, domains, arrays of these), each after an exact round-trip test | Approved (Phase 4c-e) |
+| 49 | New schema objects: views, materialized views (data recomputed), SQL/PL/pgSQL functions and procedures, triggers (created after loading), RLS policies, comments; merged as whole objects | Approved (Phase 4c-e) |
+| 50 | 4d: opt-in trigger-based identity tracking in a `pgv_track` schema, read in the capture snapshot; logical decoding not used | Approved (Phase 4c-e) |
+| 51 | 4e: remotes = object store (folder or S3-compatible) + metadata DB; push publishes last; fetch with remote-tracking names; clone and partial clone; S3 as an optional extra; MinIO for tests | Approved (Phase 4c-e); built. Accepted 2026-11-29 WITHOUT the S3/MinIO test run (the MinIO image could not be pulled); S3 store untested against a real server |
+| 52 | Order 4c keys, 4c types, 4c objects, 4d, 4e; each part with its own acceptance tests and approval gate | Approved (Phase 4c-e) |
