@@ -73,7 +73,7 @@ def collect_garbage(repo: Repository, *, apply: bool = False, grace: timedelta =
 
 
 def reachable_commits(repo: Repository) -> set[str]:
-    roots = set(repo.meta.branches(repo.id).values())
+    roots = set(repo.meta.branches(repo.id).values()) | set(repo.meta.remote_refs(repo.id).values())
     roots |= {w.base_commit for w in repo.meta.worktrees(repo.id).values() if w.base_commit}
     anc = Ancestry(repo.store)
     out: set[str] = set()

@@ -110,10 +110,13 @@ class Repository:
         return self.meta.branch_head(self.id, branch)
 
     def resolve(self, ref: str) -> str:
-        """A branch name or a full commit id -> commit id."""
+        """A branch name, a remote-tracking name (origin/main) or a full commit id -> commit id."""
         head = self.meta.branch_head(self.id, ref)
         if head is not None:
             return head
+        tracked = self.meta.remote_refs(self.id).get(ref)           # "origin/main" (decision 51)
+        if tracked is not None:
+            return tracked
         if is_object_hash(ref) and self.store.exists(ref):
             return ref
         raise RepositoryError(f"{ref!r} is neither a branch of repository {self.info.name!r} nor a stored commit")

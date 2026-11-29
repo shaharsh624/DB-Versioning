@@ -36,6 +36,7 @@ from datetime import datetime
 from uuid import UUID
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 
 from pgv.core.manifest import Commit
 from pgv.errors import BranchMovedError, RepositoryError
@@ -139,7 +140,23 @@ _V3 = r"""
 ALTER TABLE pgv_meta.repositories ADD COLUMN tracking boolean NOT NULL DEFAULT false;
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3)    # MIGRATIONS[i] brings the database to version i + 1
+_V4 = r"""
+-- Phase 4e: remote repositories (decision 51). A remote is an object store plus a metadata
+-- database; its connection string is stored WITHOUT a password (environment or pgpass only).
+CREATE TABLE pgv_meta.remotes (
+    repository_id  uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    name           text NOT NULL CHECK (name ~ '^[A-Za-z0-9_.-]+$'),
+    store_uri      text NOT NULL,
+    metadata_dsn   text NOT NULL,
+    remote_repo    text NOT NULL,          -- the repository's name in the remote metadata database
+    PRIMARY KEY (repository_id, name)
+);
+-- remote-tracking names ("origin/main"): read-only copies of the remote's branches
+ALTER TABLE pgv_meta.refs DROP CONSTRAINT refs_kind_check;
+ALTER TABLE pgv_meta.refs ADD CONSTRAINT refs_kind_check CHECK (kind IN ('branch', 'tag', 'remote'));
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)
@@ -336,6 +353,83 @@ class MetadataStore:
                 if cur.rowcount != 1:
                     raise BranchMovedError(f"working database of {worktree!r} changed while this commit was being "
                                            f"prepared; nothing was published")
+
+    # -- remotes (decision 51) ------------------------------------------------------------
+    def add_remote(self, repo: UUID, name: str, store_uri: str, metadata_dsn: str, remote_repo: str) -> None:
+        if conninfo_to_dict(metadata_dsn).get("password"):
+            raise RepositoryError("refusing to store a connection string with a password; give the password "
+                                  "through PGPASSWORD or PostgreSQL's password file instead")
+        with self._connect() as c:
+            try:
+                c.execute("INSERT INTO pgv_meta.remotes (repository_id, name, store_uri, metadata_dsn, remote_repo) "
+                          "VALUES (%s, %s, %s, %s, %s)", (repo, name, store_uri, metadata_dsn, remote_repo))
+            except psycopg.errors.UniqueViolation:
+                raise RepositoryError(f"a remote named {name!r} already exists") from None
+            except psycopg.errors.CheckViolation:
+                raise RepositoryError(f"{name!r} is not a valid remote name (letters, digits, _ . -)") from None
+
+    def remotes(self, repo: UUID) -> dict[str, tuple[str, str, str]]:
+        """name -> (store uri, metadata dsn, repository name there)."""
+        with self._connect() as c:
+            return {r[0]: (r[1], r[2], r[3]) for r in c.execute(
+                "SELECT name, store_uri, metadata_dsn, remote_repo FROM pgv_meta.remotes WHERE repository_id = %s "
+                "ORDER BY name", (repo,))}
+
+    def remove_remote(self, repo: UUID, name: str) -> None:
+        with self._connect() as c, c.transaction():
+            c.execute("DELETE FROM pgv_meta.refs WHERE repository_id = %s AND kind = 'remote' AND starts_with(name, %s)",
+                      (repo, name + "/"))
+            if c.execute("DELETE FROM pgv_meta.remotes WHERE repository_id = %s AND name = %s",
+                         (repo, name)).rowcount != 1:
+                raise RepositoryError(f"no remote named {name!r}")
+
+    def remote_refs(self, repo: UUID) -> dict[str, str]:
+        """"origin/main" -> commit, for every remote-tracking name."""
+        with self._connect() as c:
+            return dict(c.execute("SELECT name, commit_id FROM pgv_meta.refs WHERE repository_id = %s "
+                                  "AND kind = 'remote' ORDER BY name", (repo,)).fetchall())
+
+    def set_remote_refs(self, repo: UUID, remote: str, heads: dict[str, str]) -> None:
+        """Replace remote `remote`'s tracking names by `heads` (branch -> commit), in one transaction."""
+        with self._connect() as c, c.transaction():
+            c.execute("DELETE FROM pgv_meta.refs WHERE repository_id = %s AND kind = 'remote' AND starts_with(name, %s)",
+                      (repo, remote + "/"))
+            for branch, commit_id in heads.items():
+                c.execute("INSERT INTO pgv_meta.refs (repository_id, kind, name, commit_id) "
+                          "VALUES (%s, 'remote', %s, %s)", (repo, f"{remote}/{branch}", commit_id))
+
+    def set_remote_ref(self, repo: UUID, remote: str, branch: str, commit_id: str) -> None:
+        with self._connect() as c:
+            c.execute("INSERT INTO pgv_meta.refs (repository_id, kind, name, commit_id) VALUES (%s, 'remote', %s, %s) "
+                      "ON CONFLICT (repository_id, kind, name) DO UPDATE SET commit_id = excluded.commit_id, "
+                      "version = pgv_meta.refs.version + 1, updated_at = now()", (repo, f"{remote}/{branch}", commit_id))
+
+    def register_commits(self, repo: UUID, commits: list[tuple[str, Commit]]) -> None:
+        """Record commits copied from elsewhere (parents BEFORE children), without moving any branch."""
+        with self._connect() as c, c.transaction():
+            for commit_id, commit in commits:
+                c.execute("""INSERT INTO pgv_meta.commits
+                             (repository_id, commit_id, manifest_id, message, author, committed_at, pg_major)
+                             VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                          (repo, commit_id, commit.manifest, commit.message, commit.author, commit.time,
+                           commit.pg_major))
+                for position, parent in enumerate(commit.parents):
+                    c.execute("INSERT INTO pgv_meta.commit_parents (repository_id, commit_id, position, parent_id) "
+                              "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING", (repo, commit_id, position, parent))
+
+    def move_branch(self, repo: UUID, branch: str, expected: str | None, new: str) -> None:
+        """Compare-and-swap a branch to an already recorded commit (creates it when `expected` is None)."""
+        with self._connect() as c, c.transaction():
+            if expected is None:
+                cur = c.execute("INSERT INTO pgv_meta.refs (repository_id, kind, name, commit_id) "
+                                "VALUES (%s, 'branch', %s, %s) ON CONFLICT DO NOTHING", (repo, branch, new))
+            else:
+                cur = c.execute("UPDATE pgv_meta.refs SET commit_id = %s, version = version + 1, updated_at = now() "
+                                "WHERE repository_id = %s AND kind = 'branch' AND name = %s AND commit_id = %s",
+                                (new, repo, branch, expected))
+            if cur.rowcount != 1:
+                raise BranchMovedError(f"branch {branch!r} moved meanwhile (expected it at "
+                                       f"{expected[:12] if expected else 'nothing'}); nothing was changed")
 
     def commit_ids(self, repo: UUID) -> set[str]:
         with self._connect() as c:
