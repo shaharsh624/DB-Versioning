@@ -43,6 +43,7 @@ import psycopg
 from psycopg import sql
 
 from pgv.core.chunks import Chunk, LineDigest, choose_width, decode_chunk, encode_chunk
+from pgv.core.keys import KeySpec, choose_bits, uuid_number
 from pgv.core.manifest import ChunkRef, Manifest, SequenceState, TableEntry
 from pgv.errors import ChunkTooLargeError, DataIntegrityError
 from pgv.postgres.connection import consistent_read, ensure_pinned
@@ -79,15 +80,16 @@ class _PkChangeDetector:
     """Remembers a short fingerprint of the non-key values of deleted and of
     inserted rows; a fingerprint on both sides suggests a changed key."""
 
-    def __init__(self, table: str, pk_index: int) -> None:
-        self.table, self.pk_index = table, pk_index
+    def __init__(self, table: str, key_idx: tuple[int, ...], display) -> None:
+        self.table, self.key_idx, self.display = table, key_idx, display
         self.deleted: dict[bytes, int] = {}
         self.inserted: dict[bytes, int] = {}
         self.overflow = False
 
     def _fp(self, line: bytes) -> bytes:
         fields = line.rstrip(b"\n").split(b"\t")
-        del fields[self.pk_index]
+        for i in sorted(self.key_idx, reverse=True):
+            del fields[i]
         return hashlib.blake2b(b"\t".join(fields), digest_size=16).digest()
 
     def note(self, side: dict[bytes, int], key: int, line: bytes) -> None:
@@ -106,7 +108,7 @@ class _PkChangeDetector:
         for fp, new_key in sorted(self.inserted.items(), key=lambda kv: kv[1]):
             old_key = self.deleted.get(fp)
             if old_key is not None:
-                out.append(f"{self.table}: key {old_key} disappeared and key {new_key} appeared with identical "
+                out.append(f"{self.table}: key {self.display(old_key)} disappeared and key {self.display(new_key)} appeared with identical "
                            f"other values; this may be a primary-key change. It is recorded as a delete plus "
                            f"an insert with a NEW identity.")
         return out
@@ -173,30 +175,49 @@ def _read_sequence(conn: psycopg.Connection, schema: str, name: str) -> Sequence
 
 def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev: TableEntry | None,
                     new_uuid: Callable[[], UUID], max_chunk_bytes: int, result: SnapshotResult,
-                    hints: dict[int, UUID] | None = None, progress: Callable[[str, int], None] | None = None):
+                    hints: dict | None = None, progress: Callable[[str, int], None] | None = None):
     qname = schema.qualified(table.name)
     cols = [c.name for c in table.columns]
-    pk_index = cols.index(table.pk)
+    kind = table.key_kind
+    key_idx = tuple(cols.index(k) for k in table.pk)
     ident = sql.Identifier(schema.name, table.name)
-    pk = sql.Identifier(table.pk)
 
-    # A parent table with the same key column carries over its width and identities.
-    same_table = prev is not None and prev.pk == table.pk
-    width = prev.width if same_table and prev.width else None
+    # A parent table with the same key (columns and kind) carries over its width/bits and identities.
+    same_table = prev is not None and prev.pk == table.pk and prev.key_kind == kind
+    width = prev.width if same_table and prev.width is not None else None
     if width is None:
-        n, lo, hi, nbytes = conn.execute(sql.SQL(
-            "SELECT count(*), min({pk}), max({pk}), coalesce(sum(octet_length(t::text)), 0) FROM {t} t"
-        ).format(pk=pk, t=ident)).fetchone()
-        width = choose_width(int(n), max(int(nbytes), int(n)), int(lo), int(hi)) if n else None
+        if kind == "int":
+            pk = sql.Identifier(table.pk[0])
+            n, lo, hi, nbytes = conn.execute(sql.SQL(
+                "SELECT count(*), min({pk}), max({pk}), coalesce(sum(octet_length(t::text)), 0) FROM {t} t"
+            ).format(pk=pk, t=ident)).fetchone()
+            width = choose_width(int(n), max(int(nbytes), int(n)), int(lo), int(hi)) if n else None
+        elif kind == "uuid":                 # ranges on the 128-bit value (no min/max aggregate for uuid)
+            pk = sql.Identifier(table.pk[0])
+            n, nbytes = conn.execute(sql.SQL(
+                "SELECT count(*), coalesce(sum(octet_length(t::text)), 0) FROM {t} t").format(t=ident)).fetchone()
+            width = None
+            if n:
+                lo = conn.execute(sql.SQL("SELECT {pk}::text FROM {t} ORDER BY {pk} LIMIT 1").format(
+                    pk=pk, t=ident)).fetchone()[0]
+                hi = conn.execute(sql.SQL("SELECT {pk}::text FROM {t} ORDER BY {pk} DESC LIMIT 1").format(
+                    pk=pk, t=ident)).fetchone()[0]
+                width = choose_width(int(n), max(int(nbytes), int(n)), uuid_number(lo.encode()),
+                                     uuid_number(hi.encode()))
+        else:
+            n, nbytes = conn.execute(sql.SQL(
+                "SELECT count(*), coalesce(sum(octet_length(t::text)), 0) FROM {t} t").format(t=ident)).fetchone()
+            width = choose_bits(int(n), max(int(nbytes), int(n))) if n else None
+    spec = KeySpec(kind, table.pk, width if width is not None else 0)
     parent_chunks = {c.bucket: c for c in prev.chunks} if same_table else {}
 
     stats = TableStats()
     digest = LineDigest()
-    detector = _PkChangeDetector(qname, pk_index)
+    detector = _PkChangeDetector(qname, key_idx, spec.display)
     refs: list[ChunkRef] = []
     seen_buckets: set[int] = set()
 
-    def flush(bucket: int, keys: list[int], lines: list[bytes]) -> None:
+    def flush(bucket: int, keys: list, lines: list[bytes]) -> None:
         old_ref = parent_chunks.get(bucket)
         old_blob, old_ids, old_lines = b"", {}, {}
         if old_ref is not None:
@@ -207,6 +228,15 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
         uuids = []
         for k, line in zip(keys, lines):
             u = old_ids.get(k)
+            own = spec.record_uuid(k)                    # uuid keys: the key IS the identity
+            if own is not None:
+                if u is None:
+                    stats.inserted += 1
+                    detector.note(detector.inserted, k, line)
+                elif old_lines[k] != line:
+                    stats.updated += 1
+                uuids.append(own)
+                continue
             if u is None:
                 if hints is None:
                     u = new_uuid()
@@ -247,20 +277,26 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
             progress(qname, stats.rows)
 
     if width is not None:
-        query = sql.SQL("COPY (SELECT {cols} FROM {t} ORDER BY {pk}) TO STDOUT").format(
-            cols=sql.SQL(", ").join(sql.Identifier(c) for c in cols), t=ident, pk=pk)
+        query = spec.copy_query(ident, tuple(cols))
         bucket: int | None = None
-        keys: list[int] = []
+        keys: list = []
         lines: list[bytes] = []
         size = 0
         with conn.cursor() as cur, cur.copy(query) as copy:
             for message in copy:
-                line = bytes(message)
+                b_sql, line = spec.split_line(bytes(message))
                 try:
-                    key = int(line.split(b"\t", pk_index + 1)[pk_index])
+                    if kind == "int":
+                        key = int(line.split(b"\t", key_idx[0] + 1)[key_idx[0]])
+                    else:
+                        key = spec.key_of(line[:-1].split(b"\t"), key_idx)
                 except (ValueError, IndexError):
-                    raise DataIntegrityError(f"{qname}: could not read the integer key of a row") from None
-                b = key // width
+                    raise DataIntegrityError(f"{qname}: could not read the key of a row") from None
+                b = spec.bucket(key)
+                if b_sql is not None and b_sql != b:
+                    raise DataIntegrityError(
+                        f"{qname}: PostgreSQL and pgv computed different chunk buckets for a key ({b_sql} vs {b}); "
+                        f"its text form is not what pgv expects. Nothing was published.")
                 if b != bucket:
                     if keys:
                         flush(bucket, keys, lines)  # type: ignore[arg-type]
@@ -269,11 +305,12 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
                 lines.append(line)
                 size += len(line)
                 if size > max_chunk_bytes:
+                    where = (f"key range {bucket * width}..{bucket * width + width - 1}" if kind == "int"
+                             else f"bucket {bucket}")
                     raise ChunkTooLargeError(
-                        f"{qname}: key range {bucket * width}..{bucket * width + width - 1} holds more than "
-                        f"{max_chunk_bytes} bytes. The table's chunk width ({width} keys) was fixed at its first "
-                        f"commit and the keys have since become much denser. Raise the chunk-size limit; "
-                        f"re-chunking a table is not supported yet.")
+                        f"{qname}: {where} holds more than {max_chunk_bytes} bytes. The table's chunking was "
+                        f"fixed at its first commit and the table has since grown much denser. Raise the "
+                        f"chunk-size limit; re-chunking a table is not supported yet.")
         if keys:
             flush(bucket, keys, lines)  # type: ignore[arg-type]
 
@@ -285,5 +322,5 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
                 stats.deleted += 1
                 detector.note(detector.deleted, k, line)
 
-    entry = TableEntry(table.pk, tuple(cols), width, stats.rows, digest.hexdigest(), tuple(refs))
+    entry = TableEntry(table.pk, tuple(cols), width, stats.rows, digest.hexdigest(), tuple(refs), kind)
     return entry, stats, detector.warnings()

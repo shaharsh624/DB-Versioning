@@ -59,17 +59,20 @@ def test_composite_keys_agree_and_sort_by_bytes(create_database):
     assert order == sorted(order)
 
 
-def test_uuid_keys_bucket_by_leading_bits(create_database):
+def test_uuid_keys_are_ranges_of_their_128_bit_value(create_database):
     ids = sorted(uuid.uuid4() for _ in range(200))
     with connect(create_database()) as c:
         c.execute("CREATE TABLE u (id uuid PRIMARY KEY)")
         with c.cursor() as cur:
             cur.executemany("INSERT INTO u VALUES (%s)", [(i,) for i in ids])
         c.commit()
-        spec = KeySpec("uuid", ("id",), 5)
+        width = 2 ** 122                                   # 64 ranges over the whole uuid space
+        spec = KeySpec("uuid", ("id",), width)
         rows = rows_in_chunk_order(c, spec, "u", ("id",))
-    assert all(b_sql == b_py == int(k[:8], 16) >> 27 for b_sql, k, b_py in rows)
-    assert [spec.record_uuid(k) for _, k, _ in rows] == ids                 # leading bits keep uuid order
+    assert all(b_sql is None for b_sql, _, _ in rows)      # no SQL bucket column: key order IS chunk order
+    assert all(b_py == uuid.UUID(k.decode()).int // width for _, k, b_py in rows)
+    assert [spec.record_uuid(k) for _, k, _ in rows] == ids
+    assert [b for _, _, b in rows] == sorted(b for _, _, b in rows)
 
 
 def test_kind_and_bits():

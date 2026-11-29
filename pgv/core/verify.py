@@ -14,9 +14,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from pgv.core.chunks import LineDigest, bucket_range, decode_chunk
-from pgv.core.restorer import load_commit
-from pgv.errors import ChunkFormatError, ManifestFormatError, ObjectCorruptError, ObjectNotFoundError
+from pgv.core.chunks import LineDigest, decode_chunk
+from pgv.core.restorer import _keys_in_bucket, load_commit
+from pgv.errors import ChunkFormatError, DataIntegrityError, ManifestFormatError, ObjectCorruptError, ObjectNotFoundError
 from pgv.storage.object_store import ObjectKind, ObjectStore
 
 _OBJECT_ERRORS = (ObjectNotFoundError, ObjectCorruptError, ChunkFormatError, ManifestFormatError)
@@ -42,7 +42,8 @@ def verify_commit(store: ObjectStore, commit_hash: str) -> VerifyReport:
         report.problems.append(f"{type(exc).__name__}: {exc}")
         return report
     for qname, entry in loaded.manifest.tables.items():
-        pk_index = entry.columns.index(entry.pk)
+        spec = entry.key_spec()
+        key_idx = tuple(entry.columns.index(k) for k in entry.pk)
         digest = LineDigest()
         table_ok = True
         for ref in entry.chunks:
@@ -54,19 +55,19 @@ def verify_commit(store: ObjectStore, commit_hash: str) -> VerifyReport:
                 table_ok = False
                 continue
             report.chunks_checked += 1
-            lo, hi = bucket_range(ref.bucket, entry.width)
             if chunk.rows != ref.rows:
                 report.problems.append(f"{where}: holds {chunk.rows} rows, manifest says {ref.rows}")
                 table_ok = False
-            if chunk.keys[0] < lo or chunk.keys[-1] > hi:
+            if not _keys_in_bucket(spec, chunk.keys, ref.bucket):
                 report.problems.append(f"{where}: keys outside the bucket's range")
                 table_ok = False
             for i, (key, line) in enumerate(zip(chunk.keys, chunk.lines())):
-                field_ = line.split(b"\t", pk_index + 1)[pk_index]
                 try:
-                    printed = int(field_)
-                except ValueError:
+                    printed = spec.key_of(line[:-1].split(b"\t"), key_idx)
+                except (ValueError, IndexError, DataIntegrityError):
                     printed = None
+                if spec.kind == "uuid" and printed == key and chunk.uuids[i] != spec.record_uuid(key):
+                    printed = None                       # a uuid key must also BE the record identity
                 if printed != key:
                     report.problems.append(f"{where}: row {i} has a key block entry that differs from its line")
                     table_ok = False

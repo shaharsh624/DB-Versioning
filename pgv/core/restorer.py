@@ -69,7 +69,7 @@ def load_commit(store: ObjectStore, commit_hash: str) -> LoadedCommit:
                                   f"{sorted(expected_tables)}")
     for name, t in schema.tables.items():
         entry = manifest.tables[schema.qualified(name)]
-        if entry.pk != t.pk or entry.columns != tuple(c.name for c in t.columns):
+        if entry.pk != t.pk or entry.key_kind != t.key_kind or entry.columns != tuple(c.name for c in t.columns):
             raise ManifestFormatError(f"manifest entry for {name} does not match its schema (key or columns)")
     if set(manifest.sequences) != {schema.qualified(s) for s in schema.sequences}:
         raise ManifestFormatError("manifest sequences do not match the schema's sequences")
@@ -130,14 +130,14 @@ def load_table(conn: psycopg.Connection, store: ObjectStore, schema: Schema, qna
     query = sql.SQL("COPY {} ({}) FROM STDIN").format(
         sql.Identifier(schema.name, table), sql.SQL(", ").join(sql.Identifier(c) for c in entry.columns))
     digest = LineDigest()
+    spec = entry.key_spec()
     with conn.cursor() as cur, cur.copy(query) as copy:
         for ref in entry.chunks:
             chunk = decode_chunk(store.get(ref.hash, ObjectKind.CHUNK))
-            lo, hi = bucket_range(ref.bucket, entry.width)
             if chunk.rows != ref.rows:
                 raise DataIntegrityError(f"{qname}: chunk {ref.hash[:12]} holds {chunk.rows} rows, "
                                          f"manifest says {ref.rows}")
-            if chunk.keys[0] < lo or chunk.keys[-1] > hi:
+            if not _keys_in_bucket(spec, chunk.keys, ref.bucket):
                 raise DataIntegrityError(f"{qname}: chunk {ref.hash[:12]} holds keys outside its range "
                                          f"(bucket {ref.bucket})")
             digest.update(chunk.data, chunk.rows)
@@ -147,17 +147,23 @@ def load_table(conn: psycopg.Connection, store: ObjectStore, schema: Schema, qna
     return digest.rows
 
 
+def _keys_in_bucket(spec, keys, bucket: int) -> bool:
+    if spec.kind == "int":                       # ranges: the first and last key decide
+        lo, hi = bucket_range(bucket, spec.param)
+        return lo <= keys[0] and keys[-1] <= hi
+    return all(spec.bucket(k) == bucket for k in keys)
+
+
 def verify_loaded(conn: psycopg.Connection, loaded: LoadedCommit) -> None:
     schema, manifest = loaded.schema, loaded.manifest
     for qname, entry in manifest.tables.items():
         table = qname.split(".", 1)[1]
-        query = sql.SQL("COPY (SELECT {} FROM {} ORDER BY {}) TO STDOUT").format(
-            sql.SQL(", ").join(sql.Identifier(c) for c in entry.columns),
-            sql.Identifier(schema.name, table), sql.Identifier(entry.pk))
+        spec = entry.key_spec()
+        query = spec.copy_query(sql.Identifier(schema.name, table), entry.columns)   # in chunk order
         digest = LineDigest()
         with conn.cursor() as cur, cur.copy(query) as copy:
             for message in copy:
-                digest.update(bytes(message), 1)
+                digest.update(spec.split_line(bytes(message))[1], 1)
         if digest.rows != entry.rows or digest.hexdigest() != entry.digest:
             raise DataIntegrityError(f"{qname}: data read back after restore differs from the commit")
     if encode_schema(capture_schema(conn, schema.name).schema) != loaded.schema_blob:

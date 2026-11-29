@@ -48,7 +48,7 @@ class ChunkRef:
 class TableEntry:
     pk: tuple[str, ...]              # primary-key columns in key order (a plain str is accepted for one)
     columns: tuple[str, ...]         # COPY column order
-    width: int | None                # int keys: range width; uuid/hash keys: bucket bits; None until rows exist
+    width: int | None                # int/uuid keys: range width; hash keys: bucket bits; None until rows exist
     rows: int
     digest: str                      # SHA-256 of all COPY lines in chunk order
     chunks: tuple[ChunkRef, ...]
@@ -70,7 +70,7 @@ class TableEntry:
         if self.width is None:
             if self.rows or self.chunks:
                 raise ManifestFormatError("a table with rows must have a key-range width")
-        elif self.key_kind == "int":
+        elif self.key_kind in ("int", "uuid"):
             req_int(self.width, "width", 1)
         else:
             req_int(self.width, "bucket bits", 0)

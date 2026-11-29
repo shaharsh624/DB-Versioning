@@ -6,8 +6,12 @@ Three kinds of primary key, chosen from the key's columns and types:
          bucket = key // width.  Keys in chunks are Python ints.  A record UUID is
          invented per row and carried from the parent.  Merge can renumber.
   uuid   ONE uuid column.  The key IS the record identity (no invented UUID).
-         bucket = the first `bits` bits of the UUID, so time-ordered UUIDs (v7) put
-         new rows in the last buckets.  Keys in chunks are the UUID's text (bytes).
+         Key RANGES on the UUID read as a 128-bit number: bucket = value // width,
+         width fixed at the first commit from the real smallest and largest key
+         (decision 44 as amended 2026-11-29).  Random UUIDs (v4) spread evenly;
+         time-ordered ones (v7) append new ranges at the end, exactly like integers.
+         (The first design, "the first 32 bits", put every v7 UUID of several years
+         into ONE bucket.)  Keys in chunks are the UUID's text (bytes).
   hash   anything else (text, numeric, dates, composite keys...).  A record UUID per
          row, carried from the parent.  bucket = the first `bits` bits of the MD5 of
          the key's canonical text.  MD5 is used only to spread keys evenly (not for
@@ -55,6 +59,11 @@ def choose_bits(rows: int, total_bytes: int) -> int:
     return min(MAX_BITS, max(0, math.ceil(math.log2(buckets))))
 
 
+def uuid_number(key: bytes) -> int:
+    """A UUID's text (as PostgreSQL prints it) read as the 128-bit number it is."""
+    return int(key.replace(b"-", b""), 16)
+
+
 def _top_bits(value32: int, bits: int) -> int:
     return value32 >> (32 - bits) if bits else 0
 
@@ -79,7 +88,7 @@ class KeySpec:
         if self.kind == "int":
             return key // self.param                          # type: ignore[operator]
         if self.kind == "uuid":
-            return _top_bits(int(key[:8], 16), self.param)    # type: ignore[index]
+            return uuid_number(key) // self.param             # type: ignore[arg-type]
         return _top_bits(int(hashlib.md5(key).hexdigest()[:8], 16), self.param)   # type: ignore[arg-type]
 
     def in_bucket(self, key: int | bytes, bucket: int) -> bool:
@@ -109,11 +118,10 @@ class KeySpec:
         return sql.SQL("concat_ws(chr(9), {})").format(sql.SQL(", ").join(esc(c) for c in self.columns))
 
     def bucket_sql(self) -> sql.Composable:
+        """Only hash keys need PostgreSQL to compute buckets: int and uuid keys are
+        ranges, so ordering by the key itself already groups rows by bucket."""
         bits = sql.Literal(32 - self.param)
-        if self.kind == "uuid":
-            first8 = sql.SQL("substr({}::text, 1, 8)").format(sql.Identifier(self.columns[0]))
-        else:
-            first8 = sql.SQL("substr(md5({}), 1, 8)").format(self.key_text_sql())
+        first8 = sql.SQL("substr(md5({}), 1, 8)").format(self.key_text_sql())
         if self.param == 0:
             return sql.SQL("0")
         return sql.SQL("(('x' || lpad({}, 16, '0'))::bit(64)::bigint >> {})").format(first8, bits)
@@ -123,14 +131,14 @@ class KeySpec:
         line starts with an extra field, the bucket PostgreSQL computed; strip it with
         `split_line`.  Integer keys need no extra field (bucket = key // width)."""
         cols = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
-        if self.kind == "int":
+        if self.kind in ("int", "uuid"):              # ranges: key order IS chunk order
             return sql.SQL("COPY (SELECT {} FROM {} ORDER BY {}) TO STDOUT").format(
                 cols, table, sql.Identifier(self.columns[0]))
         return sql.SQL("COPY (SELECT {}, {} FROM {} ORDER BY 1, convert_to({}, 'UTF8')) TO STDOUT").format(
             self.bucket_sql(), cols, table, self.key_text_sql())
 
     def split_line(self, line: bytes) -> tuple[int | None, bytes]:
-        if self.kind == "int":
+        if self.kind in ("int", "uuid"):
             return None, line
         bucket, rest = line.split(b"\t", 1)
         return int(bucket), rest

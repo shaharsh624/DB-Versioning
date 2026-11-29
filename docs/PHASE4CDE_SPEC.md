@@ -17,10 +17,13 @@ real projects:
 **(a) Native UUID primary keys** (common in new projects, recommended by context 2.6).
 * **Record identity = the key itself.** No separate UUID is invented; the key IS the identity, so two
   branches can never mistake one record for another.
-* **Chunking by the key's leading bits:** a table gets a fixed number of buckets at its first commit
-  (a power of two, sized by the same 16 KB / table-size-over-8192 rule), and a row's bucket is the first
-  bits of its UUID. Random UUIDs (version 4) spread evenly; time-ordered UUIDs (version 7, whose first
-  bits are a timestamp) put new rows in the last buckets, so appends touch few chunks, like integers.
+* **Chunking by key ranges, exactly like integers** (decision 44 as amended 2026-11-29): the UUID is
+  read as the 128-bit number it is, and the range width is fixed at the first commit from the real
+  smallest and largest key. Random UUIDs (version 4) spread evenly; time-ordered UUIDs (version 7,
+  whose first bits are a timestamp) put new rows in new ranges at the end, so appends touch few chunks.
+  *Why amended:* the first design bucketed by the UUID's first 32 bits with a fixed bucket count; for
+  v7 UUIDs those bits are a timestamp, so every row created within several YEARS fell into one bucket
+  and grew until the 64 MB chunk limit stopped the commit. A test caught it before anything relied on it.
   Honest cost: with random v4 keys, inserting rows scatters them over many chunks (E2 measured this
   pattern: many chunks rewritten per commit). That is inherent to random keys, not fixable by pgv.
 
