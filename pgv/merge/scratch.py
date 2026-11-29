@@ -49,11 +49,15 @@ def build(plan: MergePlan, conn: psycopg.Connection) -> list[MergeConflict]:
             for stmt in pre_data(schema):
                 conn.execute(stmt)
             for q in plan.tables:
-                for cols, rows in plan.batches(q):
-                    with conn.cursor() as cur, cur.copy(sql.SQL("COPY {} ({}) FROM STDIN").format(
-                            sql.Identifier(*q.split(".", 1)), sql.SQL(", ").join(map(sql.Identifier, cols)))) as cp:
-                        for _, _, line in rows:
-                            cp.write(line)
+                try:
+                    with conn.transaction():   # a savepoint: a DOMAIN rule is checked while loading
+                        _load(plan, q, conn)
+                except psycopg.errors.IntegrityError as exc:
+                    conflicts.append(MergeConflict(
+                        "constraint", q, None, f"domain rule {exc.diag.constraint_name or '?'} fails on the merged "
+                        f"data ({exc.sqlstate}: {exc.diag.message_primary})"))
+            if conflicts:
+                raise _Abort()
             conflicts = check_constraints(plan, conn)
             if conflicts:
                 raise _Abort()
@@ -72,6 +76,14 @@ def build(plan: MergePlan, conn: psycopg.Connection) -> list[MergeConflict]:
     except _Abort:
         pass
     return conflicts
+
+
+def _load(plan: MergePlan, q: str, conn: psycopg.Connection) -> None:
+    for cols, rows in plan.batches(q):
+        with conn.cursor() as cur, cur.copy(sql.SQL("COPY {} ({}) FROM STDIN").format(
+                sql.Identifier(*q.split(".", 1)), sql.SQL(", ").join(map(sql.Identifier, cols)))) as cp:
+            for _, _, line in rows:
+                cp.write(line)
 
 
 class _Abort(Exception):

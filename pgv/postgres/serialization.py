@@ -48,7 +48,8 @@ _KIND_NAMES = {"d": "domain", "c": "composite", "r": "range", "m": "multirange",
 
 
 def _scalar_ok(type_name: str | None, kind: str | None) -> bool:
-    return kind == "e" or (kind == "b" and type_name in SUPPORTED_BASE_TYPES) \
+    # domains ("d") are validated with the schema (their base type must be supported)
+    return kind in ("e", "d") or (kind == "b" and type_name in SUPPORTED_BASE_TYPES) \
         or (kind in ("r", "m") and type_name in SUPPORTED_RANGE_TYPES)
 
 

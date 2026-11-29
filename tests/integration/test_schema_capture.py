@@ -205,7 +205,9 @@ REFUSED = [
     ("CREATE SCHEMA aux; CREATE FUNCTION aux.trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';"
      "CREATE TABLE t (id int PRIMARY KEY); CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION aux.trg()",
      "trigger tg"),
-    ("CREATE DOMAIN pos AS int CHECK (VALUE > 0); CREATE TABLE t (id int PRIMARY KEY, p pos)", "domain"),
+    ("CREATE TYPE pair AS (a int, b int); CREATE DOMAIN dp AS pair", "domain dp: its base type"),
+    ("CREATE DOMAIN dv AS int; ALTER DOMAIN dv ADD CONSTRAINT pos CHECK (VALUE > 0) NOT VALID", "NOT VALID"),
+    ('CREATE DOMAIN dc AS text COLLATE "C"', "domain dc: a non-default collation"),
     ("CREATE TYPE pair AS (a int, b int)", "composite type"),
     ("CREATE TYPE r AS RANGE (subtype = int4)", "range type r"),
     ("CREATE TYPE r AS RANGE (subtype = int4); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),

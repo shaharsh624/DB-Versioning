@@ -50,6 +50,15 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
     for name, labels in schema.enums.items():
         out.append(sql.SQL("CREATE TYPE {} AS ENUM ({})").format(
             sql.Identifier(ns, name), sql.SQL(", ").join(sql.Literal(lbl) for lbl in labels)))
+    for d in schema.domains.values():          # complete: COPY checks each value while loading
+        stmt = sql.SQL("CREATE DOMAIN {} AS ").format(sql.Identifier(ns, d.name)) + sql.SQL(d.base_type)
+        if d.default is not None:
+            stmt += sql.SQL(" DEFAULT ") + sql.SQL(d.default)
+        if d.not_null:
+            stmt += sql.SQL(" NOT NULL")
+        for cname, cdef in d.checks:
+            stmt += sql.SQL(" CONSTRAINT {} ").format(sql.Identifier(cname)) + sql.SQL(cdef)
+        out.append(stmt)
     for seq in schema.sequences.values():
         if not seq.identity:
             out.append(sql.SQL("CREATE SEQUENCE {} ").format(sql.Identifier(ns, seq.name))
