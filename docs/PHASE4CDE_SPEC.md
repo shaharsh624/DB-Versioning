@@ -75,6 +75,33 @@ Each type is added only after an exact round-trip test, like E1's, and a merge t
 * arrays of all of these.
 Still refused: composite types, extension types (hstore, PostGIS), large objects.
 
+*As built (4c types):*
+* Probed first on the real server: every type above round-trips exactly through COPY text.
+* **Bug found and fixed (also affected 4c keys):** hash-key text was computed in SQL with a
+  `::text` cast, which is NOT what COPY prints for every type: it drops `char(n)`'s padding and
+  adds inet's `/32`. Such keys made PostgreSQL and pgv disagree on buckets (the capture refused,
+  so nothing was ever filed wrongly). The key text now comes from the type's output function,
+  `format('%s', v)`, exactly what COPY uses.
+* **Ranges: built-in only** (`int4range`, `int8range`, `numrange`, `daterange`, `tsrange`,
+  `tstzrange` and their multiranges). A user-defined range type (`CREATE TYPE ... AS RANGE`) is a
+  schema object with its own subtype functions, and stays refused for now.
+* **money:** `lc_monetary = C` is pinned. The test server only has the C and en_US locales, so
+  the test proves the pin (a database default of en_US is overridden; drift is detected), not a
+  different currency format.
+* **Domains: created complete, before loading** (not two-phase like table constraints).
+  PostgreSQL refuses `ALTER DOMAIN ... ADD CONSTRAINT / SET NOT NULL` once any column holds an
+  array of the domain, so the rules cannot be added after loading. COPY therefore checks each
+  value as it arrives. In a merge, each table is loaded under a savepoint, so a domain rule
+  broken by the combination of both sides is a readable "constraint" conflict.
+* A domain's base type must itself be versionable (a supported built-in type, an enum or domain
+  of the schema, or an array of those); a non-default collation or a NOT VALID domain rule is
+  refused; GRANTs on a domain are warned about, not preserved.
+* Domains are ordered so a domain comes after the domain it is based on. Schemas without
+  domains encode to exactly the same bytes as before.
+* Domain-typed primary keys are "hash" keys, never renumbered.
+* **Bug found and fixed:** rebuilding a working database after a schema change (update, and the
+  end of a merge) did not drop domains, so the recreate failed with "type already exists".
+
 ### 1.3 More schema objects (decision 49)
 * **Views:** definition via `pg_get_viewdef`. Created after the tables, ordered by their
   dependencies on each other.

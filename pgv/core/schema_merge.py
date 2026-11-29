@@ -108,6 +108,7 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
                                      f"({base.name!r}, {ours.name!r}, {theirs.name!r})")]
     enums = _merge_keyed(base.enums, ours.enums, theirs.enums, "enum", "", conflicts)
     seqs = _merge_keyed(base.sequences, ours.sequences, theirs.sequences, "sequence", "", conflicts)
+    domains = _merge_keyed(base.domains, ours.domains, theirs.domains, "domain", "", conflicts)
     tables: dict[str, Table] = {}
     for name in sorted(set(base.tables) | set(ours.tables) | set(theirs.tables)):
         b, o, t = base.tables.get(name), ours.tables.get(name), theirs.tables.get(name)
@@ -125,4 +126,7 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
             tables[name] = result
     if conflicts:
         return None, sorted(conflicts)
-    return Schema(ours.name, enums, seqs, tables), []
+    # creation order: ours' order, then theirs' additions (a domain is based on an EARLIER one)
+    order = [n for n in ours.domains if n in domains] + [n for n in theirs.domains if n in domains
+                                                           and n not in ours.domains]
+    return Schema(ours.name, enums, seqs, tables, {n: domains[n] for n in order}), []

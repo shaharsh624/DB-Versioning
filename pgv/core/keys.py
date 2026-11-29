@@ -104,9 +104,13 @@ class KeySpec:
     # -- SQL side (streaming in bucket order) ---------------------------------------------
     def key_text_sql(self) -> sql.Composable:
         """The canonical key text, computed by PostgreSQL: each column's text with COPY's
-        escaping (backslash first, then the control characters COPY escapes), joined by tabs."""
+        escaping (backslash first, then the control characters COPY escapes), joined by tabs.
+
+        The text comes from the type's OUTPUT function (`format('%s', v)`), exactly what COPY
+        prints.  A cast `v::text` is NOT the same for every type: it drops char(n)'s padding and
+        adds inet's /32."""
         def esc(col: str) -> sql.Composable:
-            expr: sql.Composable = sql.SQL("{}::text").format(sql.Identifier(col))
+            expr: sql.Composable = sql.SQL("format('%s', {})").format(sql.Identifier(col))
             for char, code in (("\\", None), ("b", 8), ("f", 12), ("n", 10), ("r", 13), ("t", 9), ("v", 11)):
                 if code is None:
                     expr = sql.SQL("replace({}, '\\', '\\\\')").format(expr)

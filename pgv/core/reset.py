@@ -82,6 +82,9 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 if left:
                     conn.execute(sql.SQL("DROP SEQUENCE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, s) for s in left)))
+                if current.domains:                            # before enums: a domain may be based on one
+                    conn.execute(sql.SQL("DROP DOMAIN {}").format(sql.SQL(", ").join(
+                        sql.Identifier(ns, d) for d in current.domains)))
                 if current.enums:
                     conn.execute(sql.SQL("DROP TYPE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, e) for e in current.enums)))

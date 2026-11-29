@@ -41,7 +41,7 @@ from pgv.core.canonical import (
 )
 from pgv.errors import ManifestFormatError, UnsupportedSchemaError
 from pgv.postgres.connection import ensure_pinned
-from pgv.postgres.serialization import SUPPORTED_BASE_TYPES
+from pgv.postgres.serialization import SUPPORTED_BASE_TYPES, SUPPORTED_RANGE_TYPES
 
 SCHEMA_FORMAT = "pgv-schema/1"
 INTEGER_KEY_TYPES = {"int2": "smallint", "int4": "integer", "int8": "bigint"}
@@ -114,11 +114,25 @@ class Sequence:
 
 
 @dataclass(frozen=True)
+class Domain:
+    """CREATE DOMAIN name AS base_type [DEFAULT ...] [NOT NULL] [CONSTRAINT c CHECK (...)] (decision 48).
+    Created COMPLETE before loading, so COPY checks every value as it arrives.  (Adding the rules
+    after loading, like table constraints, is impossible in general: PostgreSQL refuses ALTER DOMAIN
+    once any column holds an ARRAY of the domain.)"""
+    name: str
+    base_type: str                         # as format_type() prints it, with search_path = the schema
+    not_null: bool = False
+    default: str | None = None
+    checks: tuple[tuple[str, str], ...] = ()      # (constraint name, definition), sorted by name
+
+
+@dataclass(frozen=True)
 class Schema:
     name: str
     enums: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sequences: dict[str, Sequence] = field(default_factory=dict)
     tables: dict[str, Table] = field(default_factory=dict)
+    domains: dict[str, Domain] = field(default_factory=dict)     # in creation order (dependencies first)
 
     def qualified(self, name: str) -> str:
         return f"{self.name}.{name}"
@@ -133,7 +147,13 @@ class SchemaCapture:
 # -- canonical encoding -----------------------------------------------------------
 
 def encode_schema(s: Schema) -> bytes:
+    extra = {}
+    if s.domains:            # only when used, so schemas without domains keep their exact bytes
+        extra["domains"] = [{"name": d.name, "base_type": d.base_type, "not_null": d.not_null,
+                             "default": d.default, "checks": [list(c) for c in d.checks]}
+                            for d in s.domains.values()]
     return canonical_json({
+        **extra,
         "format": SCHEMA_FORMAT,
         "name": s.name,
         "enums": {n: list(labels) for n, labels in s.enums.items()},
@@ -156,7 +176,23 @@ def _opt_str(v: object, what: str) -> str | None:
 
 
 def decode_schema(blob: bytes) -> Schema:
-    d = require_fields(parse_canonical(blob, "schema"), {"format", "name", "enums", "sequences", "tables"}, "schema")
+    d = parse_canonical(blob, "schema")
+    domains_raw = d.pop("domains", []) if isinstance(d, dict) else []
+    d = require_fields(d, {"format", "name", "enums", "sequences", "tables"}, "schema")
+    domains: dict[str, Domain] = {}
+    for x in req_list(domains_raw, "domains"):
+        require_fields(x, {"name", "base_type", "not_null", "default", "checks"}, "domain")
+        checks = []
+        for c in req_list(x["checks"], "domain checks"):
+            c = req_list(c, "domain check")
+            if len(c) != 2:
+                raise ManifestFormatError("a domain check is [name, definition]")
+            checks.append((req_str(c[0], "check name"), req_str(c[1], "check definition")))
+        n = req_str(x["name"], "domain name")
+        if n in domains:
+            raise ManifestFormatError(f"domain {n} appears twice")
+        domains[n] = Domain(n, req_str(x["base_type"], "domain base type"), req_bool(x["not_null"], "not_null"),
+                            _opt_str(x["default"], "domain default"), tuple(checks))
     if d["format"] != SCHEMA_FORMAT:
         raise ManifestFormatError(f"unsupported schema format {d['format']!r} (this pgv reads {SCHEMA_FORMAT})")
     enums = {n: tuple(req_str(x, f"enum {n} label") for x in req_list(v, f"enum {n}"))
@@ -205,7 +241,7 @@ def decode_schema(blob: bytes) -> Schema:
         if not set(pk) <= {c.name for c in cols}:
             raise ManifestFormatError(f"table {n}: primary key {pk!r} is not made of its columns")
         tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx))
-    return Schema(req_str(d["name"], "schema name"), enums, seqs, tables)
+    return Schema(req_str(d["name"], "schema name"), enums, seqs, tables, domains)
 
 
 # -- capture --------------------------------------------------------------------
@@ -230,6 +266,7 @@ def capture_schema(conn: psycopg.Connection, schema: str = "public") -> SchemaCa
     _check_other_objects(conn, ns, problems, warnings)
     _check_external_dependencies(conn, ns, schema, problems)
     enums = _capture_enums(conn, ns)
+    domains = _capture_domains(conn, ns, problems, warnings)
     sequences = _capture_sequences(conn, ns, problems, warnings)
     tables = _capture_tables(conn, ns, enums, problems, warnings)
     for seq in sequences.values():
@@ -237,7 +274,7 @@ def capture_schema(conn: psycopg.Connection, schema: str = "public") -> SchemaCa
             problems.append(f"sequence {seq.name} is owned by {seq.owned_by[0]}, which is not a versioned table")
     if problems:
         raise UnsupportedSchemaError(schema, sorted(set(problems)))
-    return SchemaCapture(Schema(schema, enums, sequences, tables), sorted(set(warnings)))
+    return SchemaCapture(Schema(schema, enums, sequences, tables, domains), sorted(set(warnings)))
 
 
 _REL_KIND = {"v": "view", "m": "materialized view", "f": "foreign table", "c": "composite type",
@@ -289,7 +326,7 @@ def _check_other_objects(conn, ns: int, problems: list[str], warnings: list[str]
         problems.append(f"{what} {name}: functions and procedures are not supported")
     for (name, typtype) in conn.execute("""
             SELECT t.typname, t.typtype::text FROM pg_type t
-            WHERE t.typnamespace = %s AND t.typtype <> 'e'
+            WHERE t.typnamespace = %s AND t.typtype NOT IN ('e', 'd')    -- enums, domains: captured
               AND NOT (t.typtype = 'b' AND t.typcategory = 'A')   -- automatic array types
               AND t.typtype <> 'c'      -- row types of tables; standalone composites are reported as relations
             ORDER BY 1""", (ns,)):
@@ -371,6 +408,68 @@ def _capture_enums(conn, ns: int) -> dict[str, tuple[str, ...]]:
     return dict(sorted(out.items()))
 
 
+def _type_ok(name: str, kind: str, nsp: int, ns: int, pg_catalog: int, domains_here: set[str]) -> bool:
+    """Can a value of this (scalar) type be saved exactly?"""
+    if nsp == pg_catalog:
+        return (kind == "b" and name in SUPPORTED_BASE_TYPES) or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES)
+    return nsp == ns and (kind == "e" or (kind == "d" and name in domains_here))
+
+
+def _capture_domains(conn, ns: int, problems: list[str], warnings: list[str]) -> dict[str, Domain]:
+    """Domains of the schema, ordered so that a domain comes after the domain it is based on."""
+    pg_catalog = conn.execute("SELECT 'pg_catalog'::regnamespace::oid").fetchone()[0]
+    rows = conn.execute("""
+        SELECT t.oid, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull,
+               pg_get_expr(t.typdefaultbin, 0), t.typcollation <> bt.typcollation,
+               bt.typname, bt.typtype::text, bt.typnamespace, (bt.typcategory = 'A'),
+               et.typname, et.typtype::text, et.typnamespace, t.typacl IS NOT NULL
+        FROM pg_type t
+        JOIN pg_type bt ON bt.oid = t.typbasetype
+        LEFT JOIN pg_type et ON et.oid = bt.typelem AND bt.typcategory = 'A'
+        WHERE t.typnamespace = %s AND t.typtype = 'd' ORDER BY t.typname""", (ns,)).fetchall()
+    names = {r[1] for r in rows}
+    found: dict[str, tuple[Domain, str | None]] = {}
+    for (oid, name, base, not_null, default, collation, bname, bkind, bns, is_array,
+         ename, ekind, ens, acl) in rows:
+        where = f"domain {name}"
+        sname, skind, sns = (ename, ekind, ens) if is_array else (bname, bkind, bns)
+        ok = True
+        if not _type_ok(sname, skind, sns, ns, pg_catalog, names):
+            problems.append(f"{where}: its base type {base} is not supported")
+            ok = False
+        if collation:
+            problems.append(f"{where}: a non-default collation is not supported")
+            ok = False
+        checks = []
+        for cname, cdef, valid in conn.execute("""
+                SELECT conname, pg_get_constraintdef(oid), convalidated FROM pg_constraint
+                WHERE contypid = %s AND contype = 'c' ORDER BY conname""", (oid,)):
+            if not valid:
+                problems.append(f"{where}: constraint {cname} is NOT VALID (not every value was checked)")
+                ok = False
+            checks.append((cname, cdef))
+        if acl:
+            warnings.append(f"{where}: GRANTs are not preserved")
+        if ok:
+            found[name] = (Domain(name, base, bool(not_null), default, tuple(checks)),
+                           sname if skind == "d" and sns == ns else None)
+    ordered: dict[str, Domain] = {}
+
+    def place(n: str, path: tuple[str, ...] = ()) -> None:
+        if n in ordered or n not in found:
+            return
+        if n in path:                                   # PostgreSQL forbids this, but never loop
+            problems.append(f"domain {n} is based on itself")
+            return
+        dep = found[n][1]
+        if dep is not None:
+            place(dep, path + (n,))
+        ordered[n] = found[n][0]
+    for n in sorted(found):
+        place(n)
+    return ordered
+
+
 def _capture_sequences(conn, ns: int, problems: list[str], warnings: list[str]) -> dict[str, Sequence]:
     rows = conn.execute("""
         SELECT c.relname, format_type(s.seqtypid, NULL), s.seqstart, s.seqincrement, s.seqmin, s.seqmax,
@@ -438,7 +537,10 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
             if nsp != ns:
                 problems.append(f"{where}: enum type {type_sql} is defined in another schema")
                 ok = False
-        elif not (kind == "b" and nsp == pg_catalog and name in SUPPORTED_BASE_TYPES):
+        elif kind == "d" and nsp == ns:
+            pass                     # the domain itself is checked (and refused if needed) by _capture_domains
+        elif not (nsp == pg_catalog and ((kind == "b" and name in SUPPORTED_BASE_TYPES)
+                                         or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES))):
             what = {"d": "domain", "c": "composite type", "r": "range type", "m": "multirange type",
                     "p": "pseudo-type"}.get(kind or "", "type")
             problems.append(f"{where}: {what} {type_sql} is not supported")

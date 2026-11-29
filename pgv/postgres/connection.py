@@ -23,6 +23,7 @@ PINNED_SETTINGS: dict[str, str] = {
     "TimeZone": "UTC",
     "client_encoding": "UTF8",
     "standard_conforming_strings": "on",
+    "lc_monetary": "C",         # money prints its currency format from this locale (decision 48)
 }
 
 
