@@ -1,6 +1,6 @@
 # Phase 4c, 4d, 4e specification (breadth, identity tracking, remote repositories)
 
-STATUS (2026-11-29): **PROPOSED, awaiting the user's approval.** Nothing in this file is built yet.
+STATUS (2026-11-29): **APPROVED by the user** (decisions 44-52). 4c keys being built on branch `phase-4c`.
 New decisions 44-52 are listed in section 4 and in docs/decisions.md as "Proposed".
 
 Context: Phase 4 was split into sub-phases (decision 37). 4a (reliability) is built and merged;
