@@ -117,11 +117,14 @@ def test_update_resets_do_not_log_and_restart_the_log(ws):
     ws.checkout("feature", create=True, from_ref="main")
     run(db(ws, "main"), "INSERT INTO staff VALUES (77, 'new', NULL)")
     c1 = ws.commit("main", "add", "t").commit
-    ws.repo.meta.create_branch(ws.repo.id, "ff", c1)
+    seq = "SELECT last_value FROM pgv_track.changes_seq_seq"
+    before = one(db(ws, "feature"), seq)
     merge_into(ws, "feature", "main", author="t")                       # fast-forward: RELOAD of feature
     with connect(db(ws, "feature")) as c:
         assert c.execute("SELECT count(*), (SELECT base_commit FROM pgv_track.state) FROM pgv_track.changes"
                          ).fetchone() == (0, c1)
+    # not even written and deleted again: reloading 150 rows wrote no log rows at all
+    assert one(db(ws, "feature"), seq) == before
 
 
 def test_a_key_changed_differently_on_both_branches_is_a_conflict(ws):

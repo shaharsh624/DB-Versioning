@@ -161,6 +161,37 @@ insert, today only warned about). 4d makes both exact, for repositories that ask
   changed row. `pgv track disable` removes everything again. The `pgv_track` schema and its triggers
   are never versioned themselves; capture recognises them by name and schema.
 * Working databases created by `checkout` get the tracker automatically when the repository uses it.
+* *As built (4d):*
+  * **What is logged:** only what can change identity: INSERT, DELETE, an UPDATE that changes the
+    primary key, TRUNCATE. Updates that keep the key cost nothing. The trigger computes the key text
+    with exactly the SQL that files rows into chunks, inside a function that pins pgv's session settings,
+    so a user session with another DateStyle or TimeZone writes the same key.
+  * **Replay, then check:** per table, the log is replayed (insert = new record, delete = gone, key
+    change = the record moves, truncate = all gone) and then checked against the rows actually read. Any
+    disagreement (a trigger was disabled, the log was edited) or ambiguity (a DEFERRABLE key letting two
+    rows share a key mid-statement) makes that table fall back to comparison, with a warning. Never a guess.
+  * **The log is relative to a base commit** (`pgv_track.state`). After publishing, exactly the rows that
+    were read are deleted (changes committed after the capture's snapshot stay for the next commit) and the
+    base moves. If that clean-up fails, the next commit sees the mismatch and compares instead of
+    replaying stale entries.
+  * **pgv's own writes are never logged:** resets (update, merge) suspend the trigger for their transaction
+    and then restart the log at the new commit; not a single log row is written for reloaded rows.
+  * **`pgv track enable`** installs the tracker in every working database (each must be committed first:
+    changes made before tracking started cannot be tracked), all or nothing, and marks the repository
+    (metadata migration v3) so `checkout` installs it in new working databases. `pgv track disable` removes
+    every trace; `pgv track status` shows the logged changes per branch.
+  * **Merge follows key changes:** an integer key was never part of the compared row (it can be
+    renumbered), so before tracking a record's integer key could not change. Now the key itself is merged
+    three ways: theirs changed it, ours did not -> theirs' key (renumbered only if that number is taken,
+    as in decision 12); both changed it differently -> conflict. Text and composite keys were already
+    compared as columns.
+  * **Statistics:** a moved record counts as updated (not deleted + inserted); a delete + re-insert counts
+    as one deletion and one insertion.
+  * **Cost and limits, honestly:** one extra row write per insert, delete or key change, plus a small
+    trigger call per changed row; the log is read into memory at commit (proportional to the changes, not
+    the table). Changes made with triggers switched off (`session_replication_role = replica`, a disabled
+    trigger) are not tracked: they are compared, as without tracking. uuid keys need no tracking (the key IS
+    the identity). Installing triggers needs the right to create triggers on the tables (their owner).
 * Not chosen: logical decoding (WAL). It needs `wal_level = logical`, which means a server restart and
   server configuration, plus a replication slot that fills the disk if pgv stops reading it.
 
