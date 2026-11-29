@@ -6,6 +6,8 @@ databases) exchange commits through a third one, the remote.
 from __future__ import annotations
 
 import os
+import uuid
+import zlib
 
 import psycopg
 import pytest
@@ -46,8 +48,22 @@ def password_from_environment(monkeypatch):
     monkeypatch.setenv("PGPASSWORD", conninfo_to_dict(ADMIN_DSN).get("password") or os.environ.get("PGPASSWORD", ""))
 
 
+S3_BASE = os.environ.get("PGV_TEST_S3")      # e.g. s3://pgv-test (a bucket on MinIO); endpoint via AWS_ENDPOINT_URL
+
+
+@pytest.fixture(params=["folder", "s3"])
+def remote_uri(request, tmp_path):
+    """The SAME tests run against a folder remote and an S3-compatible one (decision 51)."""
+    if request.param == "folder":
+        return str(tmp_path / "remote")
+    if not S3_BASE:
+        pytest.skip("no S3 test server configured (set PGV_TEST_S3=s3://bucket and AWS_ENDPOINT_URL, "
+                    "AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY)")
+    return f"{S3_BASE.rstrip('/')}/run-{uuid.uuid4().hex}"           # a fresh prefix per test
+
+
 @pytest.fixture
-def world(create_database, databases, tmp_path):
+def world(create_database, databases, tmp_path, remote_uri):
     """Repository A (with its source database as main's working database) and an empty remote."""
     source = create_database("pgv_ra")
     run(source, SCHEMA)
@@ -56,10 +72,10 @@ def world(create_database, databases, tmp_path):
     ws_a = Workspace(a, ADMIN_DSN)
     ws_a.commit("main", "base", "alice")
     remote_meta = no_password(create_database("pgv_remote_meta"))
-    rm.add_remote(a, "origin", str(tmp_path / "remote"), remote_meta, "shared")
+    rm.add_remote(a, "origin", remote_uri, remote_meta, "shared")
     for n in ("rb", "rc"):
         databases.created.append(database_name_for(n, "main"))
-    yield {"a": a, "ws_a": ws_a, "remote_store": str(tmp_path / "remote"), "remote_meta": remote_meta,
+    yield {"a": a, "ws_a": ws_a, "remote_store": remote_uri, "remote_meta": remote_meta,
            "tmp": tmp_path, "create_database": create_database}
     with psycopg.connect(ADMIN_DSN) as c:
         left = [r[0] for r in c.execute("SELECT datname FROM pg_database WHERE datname ~ '^r[abc]_merge_'")]
@@ -171,8 +187,11 @@ def test_a_damaged_object_on_the_remote_is_never_fetched(world):
     rm.push(a, "origin", "main")
     store = rm.open_store(world["remote_store"])
     manifest = load_commit(store, a.head("main")).commit.manifest
-    path = store.path_for(manifest)
-    path.write_bytes(path.read_bytes()[:-5] + b"xxxxx")             # damage it in place
+    damaged = zlib.compress(b"manifest\n" + b"not what was stored", 1)
+    if hasattr(store, "path_for"):
+        store.path_for(manifest).write_bytes(damaged)                 # damage it in place
+    else:
+        store._overwrite_raw(manifest, damaged)
     with pytest.raises(ObjectCorruptError):
         clone(world, "rb")
 

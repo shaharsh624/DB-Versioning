@@ -213,6 +213,26 @@ Share a repository between machines, like `git push` / `git fetch` / `git clone`
   arrived is identical whoever sent it.
 * S3 support needs a new dependency (`boto3`), installed only with an extra (`pip install pgv[s3]`).
   Tests run against MinIO in Docker, a real S3-compatible server, not a mock.
+* *As built (4e):*
+  * **Every object is copied with get() then put():** checked by its hash at the source and hashed again at
+    the destination, so a damaged object is never passed on (a damaged remote manifest makes clone fail,
+    tested).
+  * **Push:** objects, then commit rows in the remote metadata (parents first), then LAST a compare-and-swap of
+    the remote branch, and only as a fast-forward ("fetch and merge first" otherwise). An interrupted push
+    leaves the remote branch untouched; the retry writes nothing new and just moves it.
+  * **Fetch** records commits locally and replaces the remote-tracking names `origin/<branch>` (metadata
+    migration v4); `merge origin/main`, `checkout -b x origin/x` and garbage collection (they are roots)
+    understand them.
+  * **Clone** = new local repository + fetch + local `main` at `origin/main` + checkout. **Partial clone**
+    (`--partial`) copies commits, manifests and schemas only; the folder's config records `lazy_remote`, and a
+    lazy store downloads each chunk the first time anything reads it, then keeps it (tested: checkout downloads
+    exactly the head's chunks; restoring an older commit then downloads only the chunks it adds).
+  * **Credentials:** a remote's metadata connection string is refused if it contains a password; S3 endpoint and
+    keys come only from the environment / AWS configuration files.
+  * **S3 (`pip install pgv[s3]`, boto3):** same object format as folders, under `prefix/objects/ab/...`; an S3 PUT
+    is atomic and durable on return. The remote tests are parametrized over a folder and S3; the S3 run needs
+    `PGV_TEST_S3=s3://bucket` plus `AWS_ENDPOINT_URL` and keys. **Not run yet:** the MinIO image could not be
+    pulled (Docker Hub and quay.io both refused anonymous access on 2026-11-29).
 * Not in this phase: client-side encryption of objects (plan section 12). It is worth adding before
   pushing data to a shared or cloud store, and the report will say so.
 
