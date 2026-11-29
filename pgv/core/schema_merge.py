@@ -93,8 +93,8 @@ def _merge_table(b: Table, o: Table, t: Table, conflicts: list[SchemaConflict]) 
         return None
     order = [c.name for c in o.columns if c.name in cols] + \
             [c.name for c in t.columns if c.name in cols and c.name not in {x.name for x in o.columns}]
-    if pk not in cols:
-        conflicts.append(SchemaConflict("primary key", name, f"the merged table has no column {pk!r} for its key"))
+    if not set(pk) <= set(cols):
+        conflicts.append(SchemaConflict("primary key", name, f"the merged table lacks a column of its key {pk!r}"))
         return None
     return Table(name, tuple(cols[c] for c in order), pk, tuple(cons[k] for k in sorted(cons)),
                  tuple(idx[k] for k in sorted(idx)))

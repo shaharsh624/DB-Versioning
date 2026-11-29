@@ -18,6 +18,13 @@ def _v(value: str | None) -> str:
     return text if len(text) <= MAX_VALUE else text[:MAX_VALUE - 4] + "...'"
 
 
+def _k(key) -> str:
+    """A key as people read it: integers as they are, text keys decoded, columns separated by ', '."""
+    if isinstance(key, bytes):
+        return key.decode("utf-8", "replace").replace("\t", ", ")
+    return str(key)
+
+
 def _row(r: Row) -> str:
     if r.values is None:
         return ""
@@ -29,20 +36,20 @@ def _table(name: str, t: TableDiff, rows: int, stat: bool) -> list[str]:
            + (f", {len(t.key_changed)} with a new key" if t.key_changed else "")
            + f"   ({t.chunks_read} chunks read, {t.chunks_skipped} identical skipped)"]
     if stat:
-        out += [f"  ! key {k}: two different records share this key" for k, _, _ in t.shared_keys[:rows]]
+        out += [f"  ! key {_k(k)}: two different records share this key" for k, _, _ in t.shared_keys[:rows]]
         return out
     items: list[tuple[int, str]] = []
-    items += [(r.key, f"  - key {r.key}{_row(r)}") for r in t.removed]
-    items += [(r.key, f"  + key {r.key}{_row(r)}") for r in t.added]
-    items += [(c.new_key, f"  ~ key {c.new_key}: " + ", ".join(f"{col} {_v(a)} -> {_v(b)}" for col, a, b in c.columns))
+    items += [(r.key, f"  - key {_k(r.key)}{_row(r)}") for r in t.removed]
+    items += [(r.key, f"  + key {_k(r.key)}{_row(r)}") for r in t.added]
+    items += [(c.new_key, f"  ~ key {_k(c.new_key)}: " + ", ".join(f"{col} {_v(a)} -> {_v(b)}" for col, a, b in c.columns))
               for c in t.changed]
-    items += [(c.new_key, f"  > key {c.old_key} -> {c.new_key} (same record)"
+    items += [(c.new_key, f"  > key {_k(c.old_key)} -> {_k(c.new_key)} (same record)"
                + ("".join(f", {col} {_v(a)} -> {_v(b)}" for col, a, b in c.columns))) for c in t.key_changed]
     items.sort(key=lambda kv: kv[0])
     out += [text for _, text in items[:rows]]
     if len(items) > rows:
         out.append(f"  ... and {len(items) - rows} more")
-    out += [f"  ! key {k}: two different records share this key (a merge would have to renumber one)"
+    out += [f"  ! key {_k(k)}: two different records share this key (a merge would have to renumber one)"
             for k, _, _ in t.shared_keys]
     return out
 

@@ -48,7 +48,7 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 41 | Tests run as a non-superuser role (LOGIN, CREATEDB); an admin connection only for setup that needs it | Approved (Phase 4) |
 | 42 | Benchmarks at 1M and 10M rows for every command; optimisations proposed one by one from the numbers | Approved (Phase 4) |
 | 43 | `pgv rechunk TABLE` (explicit one-table rewrite with a new width) only if 4b shows the need | Approved (Phase 4) |
-| 44 | Native UUID keys: the key is the record identity; buckets by the UUID's leading bits, fixed count per table | Approved (Phase 4c-e) |
+| 44 | Native UUID keys: the key is the record identity. **Amended 2026-11-29 (user approved):** chunked by KEY RANGES on the UUID's 128-bit value (width fixed at the first commit, like integers), not by its first 32 bits, which put every time-ordered (v7) UUID of several years into one chunk | Approved (Phase 4c-e), amended |
 | 45 | Other and composite keys: record UUIDs as for integers; buckets by MD5 of the key's COPY text (PostgreSQL computes it for streaming, Python for lookups); in-chunk order by key bytes; chunk format PGC2 (PGC1 still read) | Approved (Phase 4c-e) |
 | 46 | Merge: only integer keys with a sequence are renumbered; UUID keys compared as the same record; other keys created on both branches are a conflict (`--prefer` resolves) | Approved (Phase 4c-e) |
 | 47 | Tables without a primary key stay refused | Approved (Phase 4c-e) |

@@ -63,6 +63,7 @@ class _Absent:
 
 
 ABSENT = _Absent()
+_REALIZE = object()             # "this reference's target changed in the merge: build its key first"
 _LATER = object()               # "look this reference up in the scan of ours" (keys can be negative: no -1)
 Field = bytes | None            # raw COPY text of one value (still escaped); None = SQL NULL
 
@@ -73,7 +74,7 @@ class Ref:
     Equality ignores where the value was read (`hint`), only WHO is pointed at."""
     table: str
     uuid: UUID | None            # None: no such record on that side (should not happen in a valid commit)
-    hint: int                    # the integer as stored on the side it came from
+    hint: int | bytes            # the key as stored on the side it came from (int, or key bytes)
     side: str                    # "base" | "ours" | "theirs"
 
     def __eq__(self, other: object) -> bool:
@@ -93,12 +94,12 @@ class MergeConflict:
     table: str
     record: UUID | None
     detail: str
-    ours_key: int | None = None
-    theirs_key: int | None = None
+    ours_key: int | bytes | None = None
+    theirs_key: int | bytes | None = None
     columns: tuple[str, ...] = ()
 
     def __str__(self) -> str:
-        keys = f" (ours key {self.ours_key}, theirs key {self.theirs_key})" if self.record else ""
+        keys = f" (ours key {_show(self.ours_key)}, theirs key {_show(self.theirs_key)})" if self.record else ""
         cols = f" columns {list(self.columns)}" if self.columns else ""
         return f"{self.kind}: {self.table}{keys}{cols}: {self.detail}"
 
@@ -115,10 +116,10 @@ class Remap:
 class TablePlan:
     name: str                                   # qualified
     columns: tuple[str, ...]                    # merged schema's order
-    pk: str
+    pk: tuple[str, ...]
     ours_entry: TableEntry | None
     skip: set[UUID] = field(default_factory=set)   # ours rows NOT to stream unchanged
-    rows: list[tuple[UUID, int, dict[str, Field | _Absent]]] = field(default_factory=list)
+    rows: list[tuple[UUID, int | bytes, dict[str, Field | _Absent]]] = field(default_factory=list)
 
 
 @dataclass
@@ -129,7 +130,7 @@ class MergePlan:
     sequences: dict[str, SequenceState] = field(default_factory=dict)
     conflicts: list[MergeConflict] = field(default_factory=list)
     remaps: list[Remap] = field(default_factory=list)
-    new_records: dict[str, dict[int, UUID]] = field(default_factory=dict)   # table -> key -> uuid, keys not in ours
+    new_records: dict[str, dict[int | bytes, UUID]] = field(default_factory=dict)   # table -> key -> uuid, keys not in ours
     changed_rows: int = 0
 
     def batches(self, table: str) -> Iterator[tuple[tuple[str, ...], Iterator[tuple[UUID, int, bytes]]]]:
@@ -191,18 +192,27 @@ class _Index:
             self._cache.move_to_end(ref.hash)
         return hit
 
-    def uuid_at(self, table: str, key: int) -> UUID | None:
+    def uuid_at(self, table: str, key) -> UUID | None:
+        """Record at `key` (int, or canonical key bytes for uuid/hash keys) on this side."""
         e = self.entry(table)
         if e is None or e.width is None:
             return None
         buckets = self._buckets.get(table)
         if buckets is None:
             buckets = self._buckets[table] = {c.bucket: c for c in e.chunks}
-        ref = buckets.get(key // e.width)
+        ref = buckets.get(e.key_spec().bucket(key))
         if ref is None:
             return None
         hit = self._chunk(ref).get(key)
         return hit[0] if hit else None
+
+    def fields_at(self, table: str, key) -> dict[str, Field] | None:
+        """The row at `key` on this side, column -> raw field."""
+        e = self.entry(table)
+        if self.uuid_at(table, key) is None:
+            return None
+        ref = self._buckets[table][e.key_spec().bucket(key)]            # type: ignore[union-attr]
+        return dict(zip(e.columns, split_fields(self._chunk(ref)[key][1])))   # type: ignore[union-attr]
 
     def max_key(self, table: str) -> int | None:
         e = self.entry(table)
@@ -258,12 +268,24 @@ def _split_idents(text: str) -> list[str]:
     return [_unquote(m.group(0)) for m in re.finditer(_IDENT, text)]
 
 
-def foreign_keys(schema: Schema) -> dict[str, dict[str, str]]:
-    """qualified table -> {fk column: referenced qualified table}; refuses unsupported FKs."""
-    out: dict[str, dict[str, str]] = {}
+@dataclass(frozen=True)
+class FK:
+    name: str                      # key used in logical rows: the column, or "a,b" for a composite FK
+    columns: tuple[str, ...]       # local columns, in the order of the referenced key
+    target: str                    # referenced qualified table (always its primary key)
+
+
+def foreign_keys(schema: Schema) -> dict[str, list[FK]]:
+    """qualified table -> its foreign keys; refuses what cannot be translated by identity.
+
+    Supported: a foreign key (one or several columns) that references the full primary key of a
+    versioned table, in key order.  A column may belong to at most one foreign key.  For tables with
+    an integer key, the key column may not itself be a foreign key (it could be renumbered twice)."""
+    out: dict[str, list[FK]] = {}
     problems = []
     for t in schema.tables.values():
-        cols: dict[str, str] = {}
+        fks: list[FK] = []
+        used: set[str] = set()
         for c in t.constraints:
             if c.kind != "f":
                 continue
@@ -273,17 +295,22 @@ def foreign_keys(schema: Schema) -> dict[str, dict[str, str]]:
                 continue
             local, ref_table, ref_cols = _split_idents(m.group(1)), _unquote(m.group(2)), _split_idents(m.group(3))
             target = schema.tables.get(ref_table)
-            if len(local) != 1 or target is None or ref_cols != [target.pk]:
-                problems.append(f"{t.name}.{c.name} does not reference the primary key of another versioned table "
-                                f"with a single column")
+            if target is None or tuple(ref_cols) != target.pk:
+                problems.append(f"{t.name}.{c.name} does not reference the full primary key of a versioned table")
                 continue
-            if local[0] == t.pk:
-                problems.append(f"{t.name}.{c.name}: a primary key that is also a foreign key is not supported")
+            if used & set(local):
+                problems.append(f"{t.name}.{c.name}: a column belongs to two foreign keys")
                 continue
-            cols[local[0]] = schema.qualified(ref_table)
-        out[schema.qualified(t.name)] = cols
+            if t.key_kind == "int" and set(local) & set(t.pk):
+                problems.append(f"{t.name}.{c.name}: an integer primary key that is also a foreign key is not "
+                                f"supported")
+                continue
+            used |= set(local)
+            fks.append(FK(local[0] if len(local) == 1 else ",".join(local), tuple(local),
+                          schema.qualified(ref_table)))
+        out[schema.qualified(t.name)] = fks
     if problems:
-        raise MergeRefusedError("merge supports only foreign keys from one column to another table's primary key: "
+        raise MergeRefusedError("merge supports foreign keys that reference another table's primary key: "
                                 + "; ".join(problems))
     return out
 
@@ -292,11 +319,14 @@ def key_sequences(schema: Schema) -> dict[str, str | None]:
     """qualified table -> qualified sequence that hands out its key numbers (or None)."""
     out: dict[str, str | None] = {}
     for t in schema.tables.values():
+        if t.key_kind != "int":                    # only integer keys are ever renumbered
+            out[schema.qualified(t.name)] = None
+            continue
         seq = None
         for s in schema.sequences.values():
-            if s.owned_by == (t.name, t.pk):
+            if s.owned_by == (t.name, t.pk[0]):
                 seq = s.name
-        pk_col = next(c for c in t.columns if c.name == t.pk)
+        pk_col = next(c for c in t.columns if c.name == t.pk[0])
         if seq is None and pk_col.default:
             m = _NEXTVAL_RE.match(pk_col.default)
             if m:
@@ -324,26 +354,36 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
     seq_of = key_sequences(schema)
     idx = {"base": _Index(base), "ours": _Index(ours), "theirs": _Index(theirs)}
     plan = MergePlan(schema, ours.store)
-    pk_of = {schema.qualified(t.name): t.pk for t in schema.tables.values()}
+    tbl = {schema.qualified(t.name): t for t in schema.tables.values()}
+    kinds = {q: t.key_kind for q, t in tbl.items()}
 
-    def logical(table: str, side: str, row: tuple[int, dict[str, Field]] | None) -> Logical | None:
+    def logical(table: str, side: str, row) -> Logical | None:
+        """The row as the merge compares it: an integer key is left out (it may be renumbered) and
+        every foreign key becomes the identity of the record it points at."""
         if row is None:
             return None
         _, fields = row
+        t = tbl[table]
         out: Logical = {}
-        for col in schema.tables[table.split(".", 1)[1]].columns:
-            if col.name == pk_of[table]:
+        in_fk = {c: fk for fk in fks[table] for c in fk.columns}
+        for col in t.columns:
+            if t.key_kind == "int" and col.name == t.pk[0]:
                 continue
-            v = fields.get(col.name, ABSENT)
-            ref_table = fks[table].get(col.name)
-            if ref_table is not None and v is not ABSENT and v is not None:
-                k = int(v)                                          # type: ignore[arg-type]
-                v = Ref(ref_table, idx[side].uuid_at(ref_table, k), k, side)
-            out[col.name] = v
+            if col.name in in_fk:
+                continue
+            out[col.name] = fields.get(col.name, ABSENT)
+        for fk in fks[table]:
+            vals = [fields.get(c, ABSENT) for c in fk.columns]
+            if any(v is None or v is ABSENT for v in vals):
+                for c, v in zip(fk.columns, vals):           # a NULL (or missing) reference: plain values
+                    out[c] = v
+                continue
+            key = int(vals[0]) if kinds[fk.target] == "int" else b"\t".join(vals)   # type: ignore[arg-type]
+            out[fk.name] = Ref(fk.target, idx[side].uuid_at(fk.target, key), key, side)
         return out
 
     # ---- pass 1: decide every changed record --------------------------------------
-    decided: dict[str, dict[UUID, tuple[Logical, str, int]]] = {}       # table -> uuid -> (row, key side, key)
+    decided: dict[str, dict[UUID, tuple[Logical, str, object]]] = {}    # table -> uuid -> (row, key side, key)
     deleted: dict[str, set[UUID]] = {}
     in_ours: dict[str, set[UUID]] = {}
     for t in schema.tables.values():
@@ -389,16 +429,17 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
                 plan.conflicts.append(MergeConflict("table", q, None, f"the table was removed on one side but its "
                                                                       f"rows changed on the {side} side"))
 
-    # ---- pass 2: numbers for records that ours does not have -------------------------
+    # ---- pass 2: numbers for INTEGER-keyed records that ours does not have ------------------
     seq_high = {n: max(_high(ours.manifest.sequences.get(n)), _high(theirs.manifest.sequences.get(n)))
                 for n in (schema.qualified(s) for s in schema.sequences)}
     final_key: dict[str, dict[UUID, int]] = {q: {u: k for u, (_, side, k) in rows.items() if side == "ours"}
-                                             for q, rows in decided.items()}
+                                             for q, rows in decided.items() if kinds[q] == "int"}
     # Tables whose keys come from ONE sequence form one group: a number that sequence handed out is
     # unique across ALL of them, so a collision is checked, and new numbers drawn, per group (decision 12).
     groups: dict[object, list[str]] = {}
     for q in decided:
-        groups.setdefault(seq_of[q] or ("no sequence", q), []).append(q)
+        if kinds[q] == "int":
+            groups.setdefault(seq_of[q] or ("no sequence", q), []).append(q)
     for group, tables in groups.items():
         seq = seq_of[tables[0]]
         taken: set[int] = set()
@@ -433,28 +474,37 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
             plan.remaps.append(Remap(q, u, k, high))
         seq_high[seq] = high
 
-    # ---- pass 3: references -> final numbers -------------------------------------------
-    pending: dict[str, set[UUID]] = {}
-
-    def resolve(ref: Ref):
-        fk = final_key.get(ref.table, {})
-        if ref.uuid in fk:
-            return fk[ref.uuid]
-        if ref.uuid is None or ref.uuid in deleted.get(ref.table, set()):
+    # ---- pass 3: references -> final keys ---------------------------------------------------
+    # Where a referenced record will be in the result, by key kind:
+    #   int    its (possibly new) number from pass 2, else its number on ours;
+    #   uuid   its key IS its identity;
+    #   hash   if it changed in this merge: its key as realized below (a key may itself contain
+    #          foreign-key columns pointing at renumbered records); else its key on ours.
+    # Records whose key on ours differs from the side the reference came from are found by ONE scan
+    # of ours per table (only after earlier merges renumbered them).
+    def cheap(ref: Ref):
+        t = ref.table
+        if ref.uuid is None or ref.uuid in deleted.get(t, set()):
             return None
-        if ref.side == "ours" or idx["ours"].uuid_at(ref.table, ref.hint) == ref.uuid:
+        if kinds[t] == "uuid":
+            return str(ref.uuid).encode()
+        if kinds[t] == "int" and ref.uuid in final_key.get(t, {}):
+            return final_key[t][ref.uuid]
+        if kinds[t] == "hash" and ref.uuid in decided.get(t, {}):
+            return _REALIZE
+        if ref.side == "ours" or idx["ours"].uuid_at(t, ref.hint) == ref.uuid:
             return ref.hint
-        pending.setdefault(ref.table, set()).add(ref.uuid)
-        return _LATER                                             # resolved after the scan below
+        return _LATER
 
+    pending: dict[str, set[UUID]] = {}
     for q, rows in decided.items():
         for row, _, _ in rows.values():
             for v in row.values():
-                if isinstance(v, Ref):
-                    resolve(v)
-    scanned: dict[str, dict[UUID, int]] = {}
-    for q, wanted in pending.items():                             # renumbered in an earlier merge: scan ours once
-        found: dict[UUID, int] = {}
+                if isinstance(v, Ref) and cheap(v) is _LATER:
+                    pending.setdefault(v.table, set()).add(v.uuid)     # type: ignore[arg-type]
+    scanned: dict[str, dict[UUID, object]] = {}
+    for q, wanted in pending.items():
+        found: dict[UUID, object] = {}
         e = idx["ours"].entry(q)
         for ref in (e.chunks if e else ()):
             c = decode_chunk(ours.store.get(ref.hash, ObjectKind.CHUNK))
@@ -463,32 +513,101 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
                     found[u] = k
         scanned[q] = found
 
+    realized: dict[tuple[str, UUID], tuple[dict, object] | None] = {}
+    busy: set[tuple[str, UUID]] = set()
+
+    def resolve(ref: Ref):
+        k = cheap(ref)
+        if k is _LATER:
+            return scanned.get(ref.table, {}).get(ref.uuid)            # type: ignore[arg-type]
+        if k is _REALIZE:
+            r = realize(ref.table, ref.uuid)                           # type: ignore[arg-type]
+            return None if r is None else r[1]
+        return k
+
+    def realize(q: str, u: UUID):
+        """(fields, final key) of a decided record, or None if it cannot be placed (dangling)."""
+        if (q, u) in realized:
+            return realized[(q, u)]
+        if (q, u) in busy:                      # a key that, through foreign keys, contains itself
+            return None
+        busy.add((q, u))
+        row, _, _ = decided[q][u]
+        t = tbl[q]
+        fields: dict[str, Field | _Absent] = {}
+        if kinds[q] == "int":
+            fields[t.pk[0]] = str(final_key[q][u]).encode()
+        fk_named = {fk.name: fk for fk in fks[q]}
+        dangling = []
+        for name, v in row.items():
+            fk = fk_named.get(name)
+            if fk is not None and isinstance(v, Ref):
+                k = resolve(v)
+                if k is None:
+                    dangling.append(name)
+                    continue
+                parts = [str(k).encode()] if isinstance(k, int) else k.split(b"\t")
+                for col, part in zip(fk.columns, parts):
+                    fields[col] = part
+            else:
+                fields[name] = v                                        # type: ignore[assignment]
+        busy.discard((q, u))
+        if dangling:
+            plan.conflicts.append(MergeConflict("dangling reference", q, u, "points at a record that the merge "
+                                                "deletes", final_key.get(q, {}).get(u), None, tuple(dangling)))
+            realized[(q, u)] = None
+            return None
+        if kinds[q] == "int":
+            key: object = final_key[q][u]
+        else:
+            parts = [fields.get(c, ABSENT) for c in t.pk]
+            if any(p is ABSENT or p is None for p in parts):
+                plan.conflicts.append(MergeConflict("dangling reference", q, u, "the record's key is incomplete in "
+                                                    "the merged schema", None, None, t.pk))
+                realized[(q, u)] = None
+                return None
+            key = b"\t".join(parts)                                     # type: ignore[arg-type]
+        realized[(q, u)] = (fields, key)
+        return realized[(q, u)]
+
     for q, rows in decided.items():
         tp = plan.tables[q]
-        for u, (row, _, _) in rows.items():
-            if u not in final_key[q]:
+        if kinds[q] == "int":
+            rows = {u: r for u, r in rows.items() if u in final_key[q]}
+        seen: dict[object, UUID] = {}
+        for u in rows:
+            r = realize(q, u)
+            if r is None:
                 continue
-            fields: dict[str, Field | _Absent] = {tp.pk: str(final_key[q][u]).encode()}
-            dangling = []
-            for col, v in row.items():
-                if isinstance(v, Ref):
-                    k = resolve(v)
-                    if k is _LATER:
-                        k = scanned.get(v.table, {}).get(v.uuid)  # type: ignore[arg-type]
-                    if k is None:
-                        dangling.append(col)
+            fields, key = r
+            moved = u not in in_ours[q] or key != rows[u][2]          # new here, or its key changed
+            if kinds[q] == "hash" and moved:
+                # pgv cannot invent a natural key: the same key created on both branches is a conflict
+                other = idx["ours"].uuid_at(q, key)
+                # (a record of ours that this merge itself moves away is left to the scratch database's
+                # duplicate-key check, which catches every remaining clash)
+                moves_away = other in rows and (realize(q, other) or (None, None))[1] != key
+                clash = seen.get(key) or (other if other is not None and other != u and other not in deleted[q]
+                                          and not moves_away else None)
+                if clash is not None and clash == other and idx["ours"].fields_at(q, key) == {
+                        c: v for c, v in fields.items() if v is not ABSENT}:
+                    continue            # both branches created the very same row: keep ours' record
+                if clash is not None:
+                    if prefer == "ours":
                         continue
-                    fields[col] = str(k).encode()
-                else:
-                    fields[col] = v                               # type: ignore[assignment]
-            if dangling:
-                plan.conflicts.append(MergeConflict("dangling reference", q, u,
-                                                    "points at a record that the merge deletes",
-                                                    final_key[q].get(u), None, tuple(dangling)))
-                continue
-            tp.rows.append((u, final_key[q][u], fields))
-            if u not in in_ours[q]:
-                plan.new_records.setdefault(q, {})[final_key[q][u]] = u
+                    if prefer == "theirs" and clash == other:
+                        tp.skip.add(other)
+                        deleted[q].add(other)
+                        tp.rows = [x for x in tp.rows if x[0] != other]
+                    else:
+                        plan.conflicts.append(MergeConflict(
+                            "key collision", q, u, f"key ({_show(key)}) was created on both branches by different "
+                            f"records; a natural key cannot be renumbered", None, None, tbl[q].pk))
+                        continue
+            seen[key] = u
+            tp.rows.append((u, key, fields))
+            if u not in in_ours[q] and kinds[q] != "uuid":
+                plan.new_records.setdefault(q, {})[key] = u
 
     # ---- sequences --------------------------------------------------------------------
     for s in schema.sequences:
@@ -510,6 +629,10 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
             plan.sequences[n] = SequenceState(high, True)
     plan.conflicts.sort(key=lambda c: (c.table, c.kind, str(c.record)))
     return plan
+
+
+def _show(key) -> str:
+    return key.decode("utf-8", "replace").replace("\t", ", ") if isinstance(key, bytes) else str(key)
 
 
 def _detail(kind: str) -> str:

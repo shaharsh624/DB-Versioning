@@ -17,10 +17,13 @@ real projects:
 **(a) Native UUID primary keys** (common in new projects, recommended by context 2.6).
 * **Record identity = the key itself.** No separate UUID is invented; the key IS the identity, so two
   branches can never mistake one record for another.
-* **Chunking by the key's leading bits:** a table gets a fixed number of buckets at its first commit
-  (a power of two, sized by the same 16 KB / table-size-over-8192 rule), and a row's bucket is the first
-  bits of its UUID. Random UUIDs (version 4) spread evenly; time-ordered UUIDs (version 7, whose first
-  bits are a timestamp) put new rows in the last buckets, so appends touch few chunks, like integers.
+* **Chunking by key ranges, exactly like integers** (decision 44 as amended 2026-11-29): the UUID is
+  read as the 128-bit number it is, and the range width is fixed at the first commit from the real
+  smallest and largest key. Random UUIDs (version 4) spread evenly; time-ordered UUIDs (version 7,
+  whose first bits are a timestamp) put new rows in new ranges at the end, so appends touch few chunks.
+  *Why amended:* the first design bucketed by the UUID's first 32 bits with a fixed bucket count; for
+  v7 UUIDs those bits are a timestamp, so every row created within several YEARS fell into one bucket
+  and grew until the 64 MB chunk limit stopped the commit. A test caught it before anything relied on it.
   Honest cost: with random v4 keys, inserting rows scatters them over many chunks (E2 measured this
   pattern: many chunks rewritten per commit). That is inherent to random keys, not fixable by pgv.
 
@@ -42,6 +45,20 @@ UUID keys, the same key on both branches IS the same record: compared normally, 
 conflict if it differs. For other keys, the same key inserted independently on both branches is a
 conflict ("the same key was created on both branches"), which `--prefer` can settle. pgv cannot invent
 a new natural key.
+
+*As built (step K5), within decision 46:*
+* The same natural key created on both branches with **identical** content is agreement, not a
+  conflict: the merge keeps ours' record (and its identity).
+* Foreign keys may have several columns (they must reference the target's full primary key, in key
+  order). A composite key may itself contain a foreign key, e.g. `(staff_id, day)`; if the merge
+  renumbers that staff record, the key follows the new number, and so does every row pointing at it.
+* A foreign-key column may be part of the key only for non-integer keys (an integer key that is also a
+  foreign key could be renumbered twice); that case stays refused, as in Phase 3.
+* When the merge decides that a key belongs to a different record than ours' (`--prefer theirs` on a
+  collision), the capture of the merge result now follows the merge's decision instead of reusing ours'
+  identity for that key. The merger's identity check after capture enforces this for every merged row.
+* Anything the plan cannot see (for example a key that moves onto another key that also moves) is
+  still caught by the scratch database's duplicate-key check before anything is published.
 
 **Tables without any primary key stay refused (decision 47).** A later option: an explicit key taken
 from a UNIQUE constraint over NOT NULL columns, chosen by you per table. Not part of this phase.
