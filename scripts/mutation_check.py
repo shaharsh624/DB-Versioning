@@ -623,6 +623,10 @@ MUTANTS = [
      '            self.local.put(kind, payload)\n',
      '',
      'tests/integration/test_remote.py::test_a_partial_clone_downloads_only_the_chunks_it_needs'),
+    ('p4c merge: a record dropped by prefer theirs is merged back in', 'pgv/merge/three_way.py',
+     '            if u in deleted[q]:                   # dropped just now',
+     '            if False:                   # dropped just now',
+     'tests/integration/test_keys_merge.py::test_the_same_natural_key_created_on_both_branches_is_a_conflict'),
 ]
 
 if ARGS.only:

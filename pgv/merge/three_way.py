@@ -589,7 +589,11 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
         if kinds[q] == "int":
             rows = {u: r for u, r in rows.items() if u in final_key[q]}
         seen: dict[object, UUID] = {}
-        for u in rows:
+        # a FIXED order (the result must never depend on chance): records new on theirs first, so a
+        # collision with one of ours is always settled before ours' record comes up
+        for u in sorted(rows, key=lambda x: (x in in_ours[q], str(x))):
+            if u in deleted[q]:                   # dropped just now by `prefer theirs` on a key collision
+                continue
             r = realize(q, u)
             if r is None:
                 continue
