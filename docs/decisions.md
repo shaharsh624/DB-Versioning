@@ -55,5 +55,5 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 48 | New types (network, bit strings, xml, ranges/multiranges, money with lc_monetary pinned, domains, arrays of these), each after an exact round-trip test | Approved (Phase 4c-e) |
 | 49 | New schema objects: views, materialized views (data recomputed), SQL/PL/pgSQL functions and procedures, triggers (created after loading), RLS policies, comments; merged as whole objects | Approved (Phase 4c-e) |
 | 50 | 4d: opt-in trigger-based identity tracking in a `pgv_track` schema, read in the capture snapshot; logical decoding not used | Approved (Phase 4c-e) |
-| 51 | 4e: remotes = object store (folder or S3-compatible) + metadata DB; push publishes last; fetch with remote-tracking names; clone and partial clone; S3 as an optional extra; MinIO for tests | Approved (Phase 4c-e) |
+| 51 | 4e: remotes = object store (folder or S3-compatible) + metadata DB; push publishes last; fetch with remote-tracking names; clone and partial clone; S3 as an optional extra; MinIO for tests | Approved (Phase 4c-e); built. Accepted 2026-11-29 WITHOUT the S3/MinIO test run (the MinIO image could not be pulled); S3 store untested against a real server |
 | 52 | Order 4c keys, 4c types, 4c objects, 4d, 4e; each part with its own acceptance tests and approval gate | Approved (Phase 4c-e) |

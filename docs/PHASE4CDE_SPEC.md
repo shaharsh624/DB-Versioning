@@ -232,7 +232,9 @@ Share a repository between machines, like `git push` / `git fetch` / `git clone`
   * **S3 (`pip install pgv[s3]`, boto3):** same object format as folders, under `prefix/objects/ab/...`; an S3 PUT
     is atomic and durable on return. The remote tests are parametrized over a folder and S3; the S3 run needs
     `PGV_TEST_S3=s3://bucket` plus `AWS_ENDPOINT_URL` and keys. **Not run yet:** the MinIO image could not be
-    pulled (Docker Hub and quay.io both refused anonymous access on 2026-11-29).
+    pulled (Docker Hub and quay.io both refused anonymous access on 2026-11-29). **Accepted by the user
+    without the S3 run (2026-11-29):** the S3 store is built but has not been tested against a real server;
+    run the remote tests with `PGV_TEST_S3` set before relying on it.
 * Not in this phase: client-side encryption of objects (plan section 12). It is worth adding before
   pushing data to a shared or cloud store, and the report will say so.
 
