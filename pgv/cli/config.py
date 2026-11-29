@@ -55,6 +55,7 @@ class Config:
     server_dsn: str | None = None
     metadata_dsn: str | None = None
     worktree: str = "main"       # the branch whose working database this folder uses
+    lazy_remote: str | None = None   # partial clone: missing objects are downloaded from this remote
 
     @property
     def store_path(self) -> Path:
@@ -81,6 +82,8 @@ def save(cfg: Config) -> None:
         lines.append(f"server_dsn = {_toml_str(cfg.server_dsn)}")
     if cfg.metadata_dsn:
         lines.append(f"metadata_dsn = {_toml_str(cfg.metadata_dsn)}")
+    if cfg.lazy_remote:
+        lines.append(f"lazy_remote = {_toml_str(cfg.lazy_remote)}")
     cfg.path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfg.path.with_suffix(".tmp")
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -96,7 +99,7 @@ def load(root: Path) -> Config:
         data = tomllib.loads(path.read_text(encoding="utf-8"))["repository"]
         return Config(root, data["name"], data["schema"], data["store"],
                       data.get("server_dsn", data.get("source_dsn")),      # Phase 1 files used source_dsn
-                      data.get("metadata_dsn"), data.get("worktree", "main"))
+                      data.get("metadata_dsn"), data.get("worktree", "main"), data.get("lazy_remote"))
     except (tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
         raise ConfigError(f"{path} is not a valid pgv configuration: {exc}") from None
 

@@ -180,3 +180,18 @@ def test_a_damaged_object_on_the_remote_is_never_fetched(world):
 def test_a_password_is_never_stored(world):
     with pytest.raises(RepositoryError, match="password"):
         rm.add_remote(world["a"], "other", "x", ADMIN_DSN, "shared")
+
+
+def test_garbage_collection_keeps_what_was_fetched(world):
+    from datetime import timedelta
+
+    from pgv.core.gc import collect_garbage
+    a, ws_a = world["a"], world["ws_a"]
+    rm.push(a, "origin", "main")
+    b, ws_b, _ = clone(world, "rb")
+    run(ws_b.dsn(ws_b.worktree("main")), "UPDATE staff SET city = 'Bergen' WHERE id = 3")
+    ws_b.commit("main", "bob", "bob")
+    rm.push(b, "origin", "main")
+    rm.fetch(a, "origin")                          # only origin/main points at the new commit here
+    collect_garbage(a, apply=True, grace=timedelta(0))
+    assert a.verify("origin/main").ok

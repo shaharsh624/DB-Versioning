@@ -33,6 +33,7 @@ import typer
 from pgv.cli import config as cfgmod
 from pgv.cli.render import render_diff
 from pgv.core.diff import DEFAULT_DIFF_ROW_LIMIT, commit_side, diff, working_side
+from pgv.core import remote as rm
 from pgv.core.metadata import MetadataStore
 from pgv.core.repository import Repository
 from pgv.core.restorer import load_commit
@@ -44,6 +45,7 @@ from pgv.errors import (
     ChunkFormatError, DataIntegrityError, ManifestFormatError, ObjectCorruptError, ObjectNotFoundError, PgvError,
 )
 from pgv.postgres.connection import connect, mask_dsn
+from pgv.storage.lazy import LazyObjectStore
 from pgv.storage.local import LocalObjectStore
 
 app = typer.Typer(help="Git-like version control for PostgreSQL schema and data.", no_args_is_help=True,
@@ -53,6 +55,9 @@ app.add_typer(worktree_app, name="worktree")
 track_app = typer.Typer(help="Exact identity tracking (opt-in): follow key changes, tell re-inserts apart.",
                         no_args_is_help=True)
 app.add_typer(track_app, name="track")
+remote_app = typer.Typer(help="Remote repositories (an object store plus a metadata database).",
+                         no_args_is_help=True)
+app.add_typer(remote_app, name="remote")
 
 EXIT_OK, EXIT_REFUSED, EXIT_DAMAGED = 0, 1, 2
 _DAMAGED = (ObjectNotFoundError, ObjectCorruptError, ChunkFormatError, ManifestFormatError, DataIntegrityError)
@@ -100,6 +105,9 @@ class Ctx:
         self.cfg = cfgmod.load(state.repo_dir)
         meta = MetadataStore(cfgmod.pick_dsn(meta_flag, cfgmod.ENV_META, self.cfg.metadata_dsn, "metadata database"))
         self.repo = Repository.open(meta, LocalObjectStore(self.cfg.store_path), self.cfg.name)
+        if self.cfg.lazy_remote:                 # a partial clone: missing objects come from the remote
+            store_uri = self.repo.meta.remotes(self.repo.id)[self.cfg.lazy_remote][0]
+            self.repo.store = LazyObjectStore(self.repo.store, rm.open_store(store_uri))
         self._server_flag = server_flag
 
     @property
@@ -510,6 +518,109 @@ def worktree_remove(target: str = typer.Argument(..., help="Branch whose working
     def run() -> None:
         ctx = Ctx(meta, server)
         typer.echo(ctx.workspace().remove(target, force=force, current=ctx.branch))
+    _guard(run)
+
+
+# -- remotes (decision 51) ---------------------------------------------------------------
+
+def _transfer(t) -> str:
+    return (f"{t.commits} commit(s), {t.objects} object(s) written ({t.bytes / 1024:.1f} KB)"
+            + (f", {t.skipped_chunks} chunk(s) left on the remote" if t.skipped_chunks else ""))
+
+
+@remote_app.command("add")
+def remote_add(name: str = typer.Argument(..., help="Remote name, e.g. origin."),
+               store_uri: str = typer.Argument(..., help="Object store: a folder, or s3://bucket/prefix."),
+               remote_meta: str = typer.Option(..., "--remote-meta", help="The remote's metadata database "
+                                                                          "(no password: use PGPASSWORD/pgpass)."),
+               remote_repo: Optional[str] = typer.Option(None, "--remote-repo", help="Repository name there "
+                                                                                     "(default: this one's)."),
+               meta: Optional[str] = MetaOpt) -> None:
+    """Record a remote."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        rm.add_remote(ctx.repo, name, store_uri, remote_meta, remote_repo)
+        typer.echo(f"added remote {name!r}: {store_uri} + {mask_dsn(remote_meta)}")
+    _guard(run)
+
+
+@remote_app.command("list")
+def remote_list(meta: Optional[str] = MetaOpt) -> None:
+    """List remotes and their remote-tracking names."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        refs = ctx.repo.meta.remote_refs(ctx.repo.id)
+        for name, (uri, dsn, there) in ctx.repo.meta.remotes(ctx.repo.id).items():
+            typer.echo(f"{name:10} {uri}  {mask_dsn(dsn)}  repository {there!r}")
+            for ref, commit in refs.items():
+                if ref.startswith(name + "/"):
+                    typer.echo(f"  {ref:30} {_short(commit)}")
+    _guard(run)
+
+
+@remote_app.command("remove")
+def remote_remove(name: str = typer.Argument(...), meta: Optional[str] = MetaOpt) -> None:
+    """Forget a remote and its remote-tracking names (nothing on the remote is touched)."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        ctx.repo.meta.remove_remote(ctx.repo.id, name)
+        typer.echo(f"removed remote {name!r}")
+    _guard(run)
+
+
+@app.command()
+def push(branch: Optional[str] = typer.Argument(None, help="Branch to push (default: this folder's)."),
+         to: str = typer.Option("origin", "--remote", help="Remote name."), meta: Optional[str] = MetaOpt) -> None:
+    """Upload a branch: objects first, then the remote branch moves (fast-forward only)."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        b = branch or ctx.branch
+        t = rm.push(ctx.repo, to, b)
+        typer.echo("; ".join(t.notes) if t.notes else f"pushed {b} to {to}: {_transfer(t)}")
+    _guard(run)
+
+
+@app.command()
+def fetch(name: str = typer.Argument("origin", help="Remote name."), meta: Optional[str] = MetaOpt) -> None:
+    """Download the remote's new commits; its branches become NAME/branch (merge them with `pgv merge`)."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        t = rm.fetch(ctx.repo, name, partial=bool(ctx.cfg.lazy_remote))
+        typer.echo(f"fetched from {name}: {_transfer(t)}")
+        for ref, commit in ctx.repo.meta.remote_refs(ctx.repo.id).items():
+            if ref.startswith(name + "/"):
+                typer.echo(f"  {ref:30} {_short(commit)}")
+    _guard(run)
+
+
+@app.command()
+def clone(store_uri: str = typer.Argument(..., help="The remote's object store (folder or s3://...)."),
+          remote_meta: str = typer.Option(..., "--remote-meta", help="The remote's metadata database."),
+          remote_repo: str = typer.Option(..., "--remote-repo", help="Repository name there."),
+          name: Optional[str] = typer.Option(None, "--name", help="Local repository name (default: the same)."),
+          partial: bool = typer.Option(False, "--partial", help="Download chunks only when first needed."),
+          server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt,
+          store: str = typer.Option("store", "--store", help="Object-store folder (relative to .pgv/).")) -> None:
+    """Copy a remote repository here and check out main into a new working database."""
+    def run() -> None:
+        root = state.repo_dir
+        if (root / cfgmod.CONFIG_DIR / cfgmod.CONFIG_FILE).exists():
+            raise cfgmod.ConfigError(f"{root / cfgmod.CONFIG_DIR} already holds a pgv configuration")
+        srv = cfgmod.pick_dsn(server, SERVER_ENVS, None, "server")
+        met = cfgmod.pick_dsn(meta, cfgmod.ENV_META, None, "metadata database")
+        local_name = name or remote_repo
+        cfg = cfgmod.Config(root, local_name, "?", store, None if cfgmod.has_password(srv) else srv,
+                            None if cfgmod.has_password(met) else met, "main", "origin" if partial else None)
+        local = LocalObjectStore(cfg.store_path)
+        st = LazyObjectStore(local, rm.open_store(store_uri)) if partial else local
+        repo, t = rm.clone(MetadataStore(met), st, local_name, str(cfg.store_path), store_uri, remote_meta,
+                           remote_repo, partial=partial)
+        w, _ = Workspace(repo, srv).checkout("main")
+        cfg.schema = repo.info.schema_name
+        cfgmod.save(cfg)
+        typer.echo(f"cloned {remote_repo!r} as {local_name!r}: {_transfer(t)}")
+        typer.echo(f"branch main works in database {w.database!r}" + ("; chunks download on first use" if partial
+                                                                       else ""))
     _guard(run)
 
 
