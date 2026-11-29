@@ -10,11 +10,14 @@ Two modes:
   reload   the schema is unchanged: drop only the foreign keys, TRUNCATE the
            versioned tables, COPY the commit's rows back in, re-add the foreign
            keys (PostgreSQL re-checks every row).  Tables keep their identity,
-           GRANTs and comments.
+           GRANTs and comments.  Triggers, policies and row-level security are
+           taken off first and put back after loading (a trigger must not fire on
+           reloaded rows, a FORCEd policy must not filter them); materialized
+           views are refreshed.
   rebuild  the schema changed: DROP the schema's versioned objects and create
-           them again from the commit (Phase 1 refusals guarantee the schema
-           holds nothing else).  GRANTs/comments on them are lost; they were
-           already reported as not versioned.  DROP is used WITHOUT CASCADE: if
+           them again from the commit (the capture's refusals guarantee the schema
+           holds nothing else).  GRANTs on them are lost; they were already
+           reported as not versioned.  DROP is used WITHOUT CASCADE: if
            anything outside the schema depends on these tables (a view in
            another schema, say), PostgreSQL refuses and nothing changes.
 
@@ -33,6 +36,7 @@ from pgv.core.restorer import load_table, verify_loaded, load_commit
 from pgv.errors import RepositoryError
 from pgv.postgres.connection import ensure_pinned
 from pgv.postgres.ddl import post_data, pre_data
+from pgv.postgres.objects import ordered
 from pgv.postgres.schema import capture_schema, encode_schema, pin_search_path
 from pgv.storage.object_store import ObjectStore
 
@@ -60,6 +64,11 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
             current = capture_schema(conn, ns).schema          # refuses if the database holds unsupported objects
             if encode_schema(current) == loaded.schema_blob:
                 mode = "reload"
+                late = [o for o in ordered(schema.objects, "after data")
+                        if o.kind in ("trigger", "policy", "row security")]
+                for o in late:
+                    for stmt in o.drop:
+                        conn.execute(stmt)
                 fks = [(t.name, c) for t in schema.tables.values() for c in t.constraints if c.kind == "f"]
                 for table, c in fks:
                     conn.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
@@ -71,8 +80,21 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 for table, c in fks:                            # re-validates every row
                     conn.execute(sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} ").format(
                         sql.Identifier(ns, table), sql.Identifier(c.name)) + sql.SQL(c.definition))
+                for o in ordered(schema.objects, "after tables"):
+                    for stmt in o.refresh:
+                        conn.execute(stmt)
+                for o in late:
+                    for stmt in o.create:
+                        conn.execute(stmt)
+                for o in ordered(schema.objects, "after data"):  # dropping a trigger/policy dropped its comment
+                    if o.kind == "comment":
+                        for stmt in o.create:
+                            conn.execute(stmt)
             else:
                 mode = "rebuild"
+                for o in reversed(ordered(current.objects, "after tables")):   # views first, then their bases
+                    for stmt in o.drop:
+                        conn.execute(stmt)
                 if current.tables:                             # one statement: FKs between them are fine
                     conn.execute(sql.SQL("DROP TABLE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, t) for t in current.tables)))
@@ -82,9 +104,15 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 if left:
                     conn.execute(sql.SQL("DROP SEQUENCE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, s) for s in left)))
+                for o in ordered(current.objects, "before tables"):   # they use the domains
+                    for stmt in o.drop:
+                        conn.execute(stmt)
                 if current.domains:                            # before enums: a domain may be based on one
                     conn.execute(sql.SQL("DROP DOMAIN {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, d) for d in current.domains)))
+                for o in ordered(current.objects, "first"):  # after the tables and domains that call them
+                    for stmt in o.drop:
+                        conn.execute(stmt)
                 if current.enums:
                     conn.execute(sql.SQL("DROP TYPE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, e) for e in current.enums)))

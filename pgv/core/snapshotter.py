@@ -45,7 +45,7 @@ from psycopg import sql
 from pgv.core.chunks import Chunk, LineDigest, choose_width, decode_chunk, encode_chunk
 from pgv.core.keys import KeySpec, choose_bits, uuid_number
 from pgv.core.manifest import ChunkRef, Manifest, SequenceState, TableEntry
-from pgv.errors import ChunkTooLargeError, DataIntegrityError
+from pgv.errors import ChunkTooLargeError, DataIntegrityError, UnsupportedSchemaError
 from pgv.postgres.connection import consistent_read, ensure_pinned
 from pgv.postgres.schema import Schema, Table, capture_schema, encode_schema
 from pgv.storage.object_store import ObjectKind, ObjectStore
@@ -147,8 +147,17 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
             key = cap.schema.qualified(name)
             prev = parent.tables.get(key) if parent else None
             hints = identity_hints.get(key, {}) if identity_hints is not None else None
-            tables[key], stats, warns = _snapshot_table(conn, store, cap.schema, table, prev, new_uuid,
-                                                        max_chunk_bytes, result, hints, progress)
+            try:
+                tables[key], stats, warns = _snapshot_table(conn, store, cap.schema, table, prev, new_uuid,
+                                                            max_chunk_bytes, result, hints, progress)
+            except psycopg.errors.InsufficientPrivilege as exc:
+                if "row-level security" not in str(exc):
+                    raise
+                # row_security = off (pinned): PostgreSQL refuses instead of silently hiding rows
+                raise UnsupportedSchemaError(cap.schema.name, [
+                    f"table {name}: a row-level security policy applies to pgv's role (FORCE ROW LEVEL SECURITY, "
+                    f"or the role is not the table's owner), so it could not read every row; connect as the "
+                    f"owner without FORCE, or as a role with BYPASSRLS"]) from None
             result.tables[key] = stats
             result.warnings.extend(warns)
         # LAST: sequences show live values, which are >= anything used by the rows read above

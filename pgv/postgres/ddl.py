@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from psycopg import sql
 
+from pgv.postgres.objects import ordered
 from pgv.postgres.schema import Schema, Sequence
 
 _KIND_ORDER = {"p": 0, "u": 1, "x": 2}        # keys first; CHECK and FK are emitted separately
@@ -50,6 +51,10 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
     for name, labels in schema.enums.items():
         out.append(sql.SQL("CREATE TYPE {} AS ENUM ({})").format(
             sql.Identifier(ns, name), sql.SQL(", ").join(sql.Literal(lbl) for lbl in labels)))
+    if any(o.kind == "function" for o in schema.objects.values()):
+        # like pg_dump: a function body may mention tables that are created later
+        out.append(sql.SQL("SET LOCAL check_function_bodies = off"))
+    out += [sql.SQL(s) for o in ordered(schema.objects, "first") for s in o.create]
     for d in schema.domains.values():          # complete: COPY checks each value while loading
         stmt = sql.SQL("CREATE DOMAIN {} AS ").format(sql.Identifier(ns, d.name)) + sql.SQL(d.base_type)
         if d.default is not None:
@@ -59,6 +64,7 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
         for cname, cdef in d.checks:
             stmt += sql.SQL(" CONSTRAINT {} ").format(sql.Identifier(cname)) + sql.SQL(cdef)
         out.append(stmt)
+    out += [sql.SQL(s) for o in ordered(schema.objects, "before tables") for s in o.create]
     for seq in schema.sequences.values():
         if not seq.identity:
             out.append(sql.SQL("CREATE SEQUENCE {} ").format(sql.Identifier(ns, seq.name))
@@ -81,6 +87,8 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
                 col += sql.SQL(" NOT NULL")
             cols.append(col)
         out.append(sql.SQL("CREATE TABLE {} ({})").format(sql.Identifier(ns, table.name), sql.SQL(", ").join(cols)))
+    # views, materialized views (empty for now) and BEGIN ATOMIC functions, dependencies first
+    out += [sql.SQL(s) for o in ordered(schema.objects, "after tables") for s in o.create]
     return out
 
 
@@ -108,8 +116,17 @@ def post_data(schema: Schema) -> list[sql.Composable]:
         for c in t.constraints:
             if c.kind == "c":
                 out.append(add(t.name, c.name, c.definition))
-    for t in tables:                                  # 4. foreign keys last: every referenced key exists by now
+    for t in tables:                                  # 4. foreign keys: every referenced key exists by now
         for c in t.constraints:
             if c.kind == "f":
                 out.append(add(t.name, c.name, c.definition))
+    out += late_objects(schema)
+    return out
+
+
+def late_objects(schema: Schema) -> list[sql.Composable]:
+    """After the data: 5. fill the materialized views (dependencies first); 6. their indexes,
+    row-level security, policies, triggers (they never fire on loaded rows) and comments."""
+    out = [sql.SQL(s) for o in ordered(schema.objects, "after tables") for s in o.refresh]
+    out += [sql.SQL(s) for o in ordered(schema.objects, "after data") for s in o.create]
     return out
