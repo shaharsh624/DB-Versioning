@@ -384,6 +384,7 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
 
     # ---- pass 1: decide every changed record --------------------------------------
     decided: dict[str, dict[UUID, tuple[Logical, str, object]]] = {}    # table -> uuid -> (row, key side, key)
+    ours_key: dict[str, dict[UUID, object]] = {}                        # table -> uuid -> its key on ours
     deleted: dict[str, set[UUID]] = {}
     in_ours: dict[str, set[UUID]] = {}
     for t in schema.tables.values():
@@ -397,6 +398,7 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
         tp = TablePlan(q, tuple(c.name for c in t.columns), t.pk, eo)
         plan.tables[q] = tp
         decided[q], deleted[q], in_ours[q] = {}, set(), set()
+        ours_key[q] = {}
         for u in co.keys() | ct.keys():
             b_row = (co.get(u) or ct.get(u))[0]                   # type: ignore[index]
             o_row = co[u][1] if u in co else b_row
@@ -417,6 +419,18 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
                     deleted[q].add(u)
                 continue
             if o_row is not None:
+                ours_key[q][u] = o_row[0]
+                bk, ok_, tk = (b_row[0] if b_row else None), o_row[0], (t_row[0] if t_row else None)
+                if t.key_kind == "int" and bk is not None and tk is not None and tk != bk:
+                    # an integer key is not part of the compared row, so merge the KEY itself three ways.
+                    # (Only identity tracking, decision 50, can tell that a record's key changed.)
+                    if ok_ == bk:
+                        decided[q][u] = (row, "theirs", tk)              # theirs moved it: follow
+                        continue
+                    if ok_ != tk:
+                        plan.conflicts.append(MergeConflict("modify/modify", q, u, "the record's key was changed "
+                                                            "differently on both branches", ok_, tk, t.pk))
+                        continue
                 decided[q][u] = (row, "ours", o_row[0])
             else:
                 key_row = t_row if t_row is not None else b_row
@@ -606,7 +620,8 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
                         continue
             seen[key] = u
             tp.rows.append((u, key, fields))
-            if u not in in_ours[q] and kinds[q] != "uuid":
+            if kinds[q] != "uuid" and (u not in in_ours[q] or ours_key[q].get(u) != key):
+                # a key ours does not hold FOR THIS RECORD: tell the capture whose it is
                 plan.new_records.setdefault(q, {})[key] = u
 
     # ---- sequences --------------------------------------------------------------------

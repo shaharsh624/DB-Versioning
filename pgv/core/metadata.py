@@ -133,7 +133,13 @@ CREATE TABLE pgv_meta.worktrees (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2)    # MIGRATIONS[i] brings the database to version i + 1
+_V3 = r"""
+-- Phase 4d: opt-in identity tracking (decision 50). When on, every working database pgv
+-- creates gets the tracker installed.
+ALTER TABLE pgv_meta.repositories ADD COLUMN tracking boolean NOT NULL DEFAULT false;
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)
@@ -142,6 +148,7 @@ class RepositoryInfo:
     name: str
     store_uri: str
     schema_name: str
+    tracking: bool = False
 
 
 @dataclass(frozen=True)
@@ -270,11 +277,15 @@ class MetadataStore:
 
     def get_repository(self, name: str) -> RepositoryInfo:
         with self._connect() as c:
-            row = c.execute("SELECT id, name, store_uri, schema_name FROM pgv_meta.repositories WHERE name = %s",
-                            (name,)).fetchone()
+            row = c.execute("SELECT id, name, store_uri, schema_name, tracking FROM pgv_meta.repositories "
+                            "WHERE name = %s", (name,)).fetchone()
         if row is None:
             raise RepositoryError(f"no repository named {name!r}")
         return RepositoryInfo(*row)
+
+    def set_tracking(self, repo: UUID, on: bool) -> None:
+        with self._connect() as c:
+            c.execute("UPDATE pgv_meta.repositories SET tracking = %s WHERE id = %s", (on, repo))
 
     def repository_names(self) -> list[str]:
         with self._connect() as c:

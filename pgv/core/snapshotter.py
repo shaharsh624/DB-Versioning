@@ -286,6 +286,8 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
     seen_buckets: set[int] = set()
     tstate, ttrunc = tracked if tracked is not None else ({}, False)
     tseen: set = set()
+    # identities the log moved to another key: their old key's absence is not a deletion
+    tmoved = {o for o in tstate.values() if isinstance(o, UUID)}
 
     def flush(bucket: int, keys: list, lines: list[bytes]) -> None:
         old_ref = parent_chunks.get(bucket)
@@ -319,7 +321,9 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
                     if origin == tracking.NEW or origin != u:
                         u = new_uuid() if origin == tracking.NEW else origin
                         if origin == tracking.NEW:
-                            stats.inserted += 1          # a delete + re-insert is a NEW record
+                            stats.inserted += 1          # a delete + re-insert is a NEW record ...
+                            if k in old_ids:
+                                stats.deleted += 1       # ... and the old one is gone
                         else:
                             stats.updated += 1           # a key change keeps the record
                         uuids.append(u)
@@ -343,7 +347,7 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
             uuids.append(u)
         current = set(keys)
         for k, line in old_lines.items():
-            if k not in current:
+            if k not in current and old_ids[k] not in tmoved:
                 stats.deleted += 1
                 detector.note(detector.deleted, k, line)
         chunk = Chunk(tuple(uuids), tuple(keys), b"".join(lines))
@@ -409,7 +413,9 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
     for b, ref in parent_chunks.items():
         if b not in seen_buckets:
             old = decode_chunk(store.get(ref.hash, ObjectKind.CHUNK))
-            for k, line in zip(old.keys, old.lines()):
+            for k, u, line in zip(old.keys, old.uuids, old.lines()):
+                if u in tmoved:
+                    continue
                 stats.deleted += 1
                 detector.note(detector.deleted, k, line)
 

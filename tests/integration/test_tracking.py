@@ -73,7 +73,8 @@ def test_reinsert_and_key_change(setup, tracked):
         assert after[1000] == before[5]                    # key change: the SAME record
         assert ca[b"NOR"] == cb[b"NO"] and sa[moved_shift[1]] == sb[moved_shift[0]]
         assert not any("primary-key change" in w for w in r.warnings)
-        assert r.tables["public.staff"].inserted == 1 and r.tables["public.staff"].updated == 1
+        st = r.tables["public.staff"]
+        assert (st.inserted, st.updated, st.deleted) == (1, 1, 1)     # 7 replaced; 5 moved, not deleted
     else:                                                   # what comparison alone concludes
         assert after[7] == before[7] and after[1000] not in before.values()
         assert ca[b"NOR"] not in cb.values()

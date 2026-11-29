@@ -155,3 +155,20 @@ def test_odd_names_survive_the_config_file(tmp_path):
     cfgmod.save(cfgmod.Config(tmp_path, 'my "repo" \\ é', "App Schema", "C:\\data\\objects"))
     back = cfgmod.load(tmp_path)
     assert (back.name, back.schema, back.store) == ('my "repo" \\ é', "App Schema", "C:\\data\\objects")
+
+
+def test_track_enable_status_disable(tmp_path, env):
+    assert pgv(tmp_path, env, "init", "--name", "trk").exit_code == 0
+    assert pgv(tmp_path, env, "commit", "-m", "first", "--author", "a").exit_code == 0
+    r = pgv(tmp_path, env, "track", "status")
+    assert r.exit_code == 0 and "tracking is off" in r.output and "not installed" in r.output
+    r = pgv(tmp_path, env, "track", "enable")
+    assert r.exit_code == 0 and "enabled for main" in r.output and "pgv track disable" in r.output, r.output
+    run_sql(env[cfgmod.ENV_SOURCE], "UPDATE staff SET id = 9000 WHERE id = 1")
+    r = pgv(tmp_path, env, "track", "status")
+    assert "tracking is on" in r.output and "1 logged change(s)" in r.output
+    r = pgv(tmp_path, env, "commit", "-m", "key change", "--author", "a")
+    assert r.exit_code == 0 and "(+0 ~1 -0)" in r.output, r.output        # one record, moved: not -1 +1
+    r = pgv(tmp_path, env, "track", "disable")
+    assert r.exit_code == 0 and "removed from main" in r.output
+    assert "tracking is off" in pgv(tmp_path, env, "track", "status").output

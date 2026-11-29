@@ -50,6 +50,9 @@ app = typer.Typer(help="Git-like version control for PostgreSQL schema and data.
                   add_completion=False)
 worktree_app = typer.Typer(help="List or remove working databases.", no_args_is_help=True)
 app.add_typer(worktree_app, name="worktree")
+track_app = typer.Typer(help="Exact identity tracking (opt-in): follow key changes, tell re-inserts apart.",
+                        no_args_is_help=True)
+app.add_typer(track_app, name="track")
 
 EXIT_OK, EXIT_REFUSED, EXIT_DAMAGED = 0, 1, 2
 _DAMAGED = (ObjectNotFoundError, ObjectCorruptError, ChunkFormatError, ManifestFormatError, DataIntegrityError)
@@ -507,6 +510,40 @@ def worktree_remove(target: str = typer.Argument(..., help="Branch whose working
     def run() -> None:
         ctx = Ctx(meta, server)
         typer.echo(ctx.workspace().remove(target, force=force, current=ctx.branch))
+    _guard(run)
+
+
+@track_app.command("enable")
+def track_enable(server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Install the tracker (schema pgv_track + one trigger per table) in every working database."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        branches = ctx.workspace().track_enable()
+        typer.echo(f"identity tracking enabled for {', '.join(branches)}. It adds a schema pgv_track and a "
+                   f"trigger on each versioned table (one extra row write per insert, delete or key change); "
+                   f"`pgv track disable` removes them")
+    _guard(run)
+
+
+@track_app.command("disable")
+def track_disable(server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Remove the tracker from every working database."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        removed = ctx.workspace().track_disable()
+        typer.echo(f"identity tracking disabled; removed from {', '.join(removed) or 'no database'}")
+    _guard(run)
+
+
+@track_app.command("status")
+def track_status(server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Show whether identities are tracked, and how many changes wait for the next commit."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        on, per = ctx.workspace().track_status()
+        typer.echo(f"identity tracking is {'on' if on else 'off'} for this repository")
+        for b, n in per.items():
+            typer.echo(f"  {b:20} " + ("not installed" if n is None else f"{n} logged change(s) since its base"))
     _guard(run)
 
 
