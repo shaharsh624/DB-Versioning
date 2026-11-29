@@ -32,6 +32,7 @@ from dataclasses import dataclass
 import psycopg
 from psycopg import sql
 
+from pgv.core import tracking
 from pgv.core.restorer import load_table, verify_loaded, load_commit
 from pgv.errors import RepositoryError
 from pgv.postgres.connection import ensure_pinned
@@ -60,6 +61,7 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
     try:
         with conn.transaction():
             conn.execute("SELECT set_config('lock_timeout', %s, true)", (lock_timeout,))
+            tracking.suspend(conn)                  # pgv's own writes are not changes to track
             pin_search_path(conn, ns)
             current = capture_schema(conn, ns).schema          # refuses if the database holds unsupported objects
             if encode_schema(current) == loaded.schema_blob:
@@ -124,6 +126,9 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
             for qname, state in manifest.sequences.items():
                 conn.execute("SELECT setval(format('%%I.%%I', %s::text, %s::text)::regclass, %s, %s)",
                              (ns, qname.split(".", 1)[1], state.last_value, state.is_called))
+            if tracking.installed(conn):            # the database IS this commit now: restart the log
+                tracking.ensure_triggers(conn, schema)
+                tracking.restart(conn, commit_hash)
             verify_loaded(conn, loaded)
     except psycopg.errors.LockNotAvailable:
         conn.rollback()

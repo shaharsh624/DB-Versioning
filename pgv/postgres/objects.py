@@ -230,7 +230,10 @@ def capture_objects(conn: psycopg.Connection, ns: int, schema: str, domains: set
     for oid, table, tname, trig, enabled, relkind in conn.execute("""
             SELECT t.oid, quote_ident(c.relname), c.relname, quote_ident(t.tgname), t.tgenabled::text, c.relkind::text
             FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
-            WHERE c.relnamespace = %s AND NOT t.tgisinternal ORDER BY c.relname, t.tgname""", (ns,)):
+            WHERE c.relnamespace = %s AND NOT t.tgisinternal
+              -- pgv's own identity-tracking triggers (Phase 4d) are never versioned
+              AND NOT (t.tgname IN ('pgv_track', 'pgv_track_truncate') AND EXISTS (SELECT 1 FROM pg_proc tp WHERE tp.oid = t.tgfoid AND tp.pronamespace = to_regnamespace('pgv_track')))
+            ORDER BY c.relname, t.tgname""", (ns,)):
         (definition,) = conn.execute("SELECT pg_get_triggerdef(%s)", (oid,)).fetchone()
         create = [definition]
         if enabled != "O":

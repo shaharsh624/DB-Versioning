@@ -44,6 +44,7 @@ from psycopg import sql
 
 from pgv.core.chunks import Chunk, LineDigest, choose_width, decode_chunk, encode_chunk
 from pgv.core.keys import KeySpec, choose_bits, uuid_number
+from pgv.core import tracking
 from pgv.core.manifest import ChunkRef, Manifest, SequenceState, TableEntry
 from pgv.errors import ChunkTooLargeError, DataIntegrityError, UnsupportedSchemaError
 from pgv.postgres.connection import consistent_read, ensure_pinned
@@ -74,6 +75,7 @@ class SnapshotResult:
     tables: dict[str, TableStats] = field(default_factory=dict)
     objects_written: int = 0
     bytes_written: int = 0
+    track_log: "tracking.TrackLog | None" = None      # read in the capture snapshot; cleared after publish
 
 
 class _PkChangeDetector:
@@ -119,7 +121,7 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
              max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
              identity_hints: dict[str, dict[int, UUID]] | None = None,
              progress: Callable[[str, int], None] | None = None, timeout: str | None = None,
-             slow_after: float = SLOW_CAPTURE_SECONDS) -> SnapshotResult:
+             slow_after: float = SLOW_CAPTURE_SECONDS, parent_commit: str | None = None) -> SnapshotResult:
     """Capture `schema` into `store`.  Writes chunk and schema objects only;
     the caller writes the manifest/commit and publishes (see repository.py).
 
@@ -132,7 +134,11 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
     long; a capture that held its snapshot longer than `slow_after` seconds
     adds a warning, because an open snapshot delays VACUUM on the source.
     Cancelling (timeout, Ctrl-C, pg_cancel_backend) rolls back the read-only
-    transaction; objects already written are left for garbage collection."""
+    transaction; objects already written are left for garbage collection.
+
+    Identity tracking (decision 50): if the database has pgv_track, its log is read in this
+    same snapshot and replayed per table (see tracking.py), but only when it is relative to
+    `parent_commit`.  `result.track_log` is what the caller clears after publishing."""
     ensure_pinned(conn)
     started = time.monotonic()
     with consistent_read(conn):
@@ -142,14 +148,39 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
         put = store.put(ObjectKind.SCHEMA, encode_schema(cap.schema))
         result = SnapshotResult(Manifest(put.hash), cap.schema, put.hash, list(cap.warnings))
         _count(result, put)
+        tlog = tracking.read_log(conn, schema)
+        result.track_log = tlog
+        use_log = tlog is not None and parent is not None and tlog.base_commit == parent_commit
+        if tlog is not None and parent is not None and not use_log:
+            result.warnings.append("the identity-tracking log is not relative to this commit's parent (an earlier "
+                                   "clean-up was interrupted, or the database was changed outside pgv); identities "
+                                   "were compared this time, and tracking starts again from this commit")
         tables: dict[str, TableEntry] = {}
         for name, table in cap.schema.tables.items():
             key = cap.schema.qualified(name)
             prev = parent.tables.get(key) if parent else None
             hints = identity_hints.get(key, {}) if identity_hints is not None else None
+            tracked = None
+            if use_log and prev is not None and prev.pk == table.pk and prev.key_kind == table.key_kind \
+                    and table.key_kind != "uuid":           # a uuid key IS its identity: nothing to track
+                if name not in tlog.triggered:              # type: ignore[union-attr]
+                    result.warnings.append(f"table {name}: its tracking trigger is missing or disabled; "
+                                           f"identities were compared")
+                elif tlog.by_table.get(name):               # type: ignore[union-attr]
+                    try:
+                        tracked = _resolve(tracking.replay(tlog.by_table[name], table.key_kind), prev, store)
+                    except tracking.Ambiguous as exc:
+                        result.warnings.append(f"table {name}: the tracking log cannot be replayed without "
+                                               f"guessing ({exc}); identities were compared")
             try:
-                tables[key], stats, warns = _snapshot_table(conn, store, cap.schema, table, prev, new_uuid,
-                                                            max_chunk_bytes, result, hints, progress)
+                try:
+                    tables[key], stats, warns = _snapshot_table(conn, store, cap.schema, table, prev, new_uuid,
+                                                                max_chunk_bytes, result, hints, progress, tracked)
+                except _TrackMismatch as exc:
+                    result.warnings.append(f"table {name}: the tracking log disagrees with the data ({exc}); "
+                                           f"identities were compared")
+                    tables[key], stats, warns = _snapshot_table(conn, store, cap.schema, table, prev, new_uuid,
+                                                                max_chunk_bytes, result, hints, progress)
             except psycopg.errors.InsufficientPrivilege as exc:
                 if "row-level security" not in str(exc):
                     raise
@@ -182,9 +213,37 @@ def _read_sequence(conn: psycopg.Connection, schema: str, name: str) -> Sequence
     return SequenceState(int(last), bool(called))
 
 
+class _TrackMismatch(Exception):
+    """The replayed tracking log does not match the rows actually read."""
+
+
+_UNTOUCHED = object()
+
+
+def _resolve(rp: "tracking.Replay", prev: TableEntry, store: ObjectStore) -> tuple[dict, bool]:
+    """Replay origins -> record UUIDs: ("parent", k) becomes the parent's identity at key k."""
+    spec, by_bucket = prev.key_spec(), {c.bucket: c for c in prev.chunks}
+    decoded: dict[int, dict] = {}
+    out: dict = {}
+    for key, origin in rp.state.items():
+        if isinstance(origin, tuple):
+            b = spec.bucket(origin[1])
+            if b not in decoded:
+                ref = by_bucket.get(b)
+                chunk = decode_chunk(store.get(ref.hash, ObjectKind.CHUNK)) if ref else None
+                decoded[b] = dict(zip(chunk.keys, chunk.uuids)) if chunk else {}
+            u = decoded[b].get(origin[1])
+            if u is None:                            # moved FROM a key the parent never had
+                raise tracking.Ambiguous("a key change from a key that did not exist")
+            origin = u
+        out[key] = origin
+    return out, rp.truncated
+
+
 def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev: TableEntry | None,
                     new_uuid: Callable[[], UUID], max_chunk_bytes: int, result: SnapshotResult,
-                    hints: dict | None = None, progress: Callable[[str, int], None] | None = None):
+                    hints: dict | None = None, progress: Callable[[str, int], None] | None = None,
+                    tracked: tuple[dict, bool] | None = None):
     qname = schema.qualified(table.name)
     cols = [c.name for c in table.columns]
     kind = table.key_kind
@@ -225,6 +284,8 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
     detector = _PkChangeDetector(qname, key_idx, spec.display)
     refs: list[ChunkRef] = []
     seen_buckets: set[int] = set()
+    tstate, ttrunc = tracked if tracked is not None else ({}, False)
+    tseen: set = set()
 
     def flush(bucket: int, keys: list, lines: list[bytes]) -> None:
         old_ref = parent_chunks.get(bucket)
@@ -246,6 +307,23 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
                     stats.updated += 1
                 uuids.append(own)
                 continue
+            if tracked is not None:                     # the tracking log says where this record came from
+                origin = tstate.get(k, _UNTOUCHED)
+                if origin is _UNTOUCHED:
+                    if ttrunc or u is None:              # appeared without any logged insert
+                        raise _TrackMismatch(f"key {spec.display(k)} is not in the log")
+                else:
+                    tseen.add(k)
+                    if origin is None:
+                        raise _TrackMismatch(f"the log says key {spec.display(k)} holds no record")
+                    if origin == tracking.NEW or origin != u:
+                        u = new_uuid() if origin == tracking.NEW else origin
+                        if origin == tracking.NEW:
+                            stats.inserted += 1          # a delete + re-insert is a NEW record
+                        else:
+                            stats.updated += 1           # a key change keeps the record
+                        uuids.append(u)
+                        continue
             if hints is not None and k in hints and hints[k] != u:
                 # the merge decided this key belongs to a DIFFERENT record than the parent's (prefer
                 # theirs replaced ours' row, or the merge deleted ours' record and theirs reuses the key)
@@ -335,5 +413,10 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
                 stats.deleted += 1
                 detector.note(detector.deleted, k, line)
 
+    if tracked is not None:
+        missing = [k for k, o in tstate.items() if o is not None and k not in tseen]
+        if missing:
+            raise _TrackMismatch(f"the log says key {spec.display(missing[0])} holds a record, but it is not there")
     entry = TableEntry(table.pk, tuple(cols), width, stats.rows, digest.hexdigest(), tuple(refs), kind)
-    return entry, stats, detector.warnings()
+    # with an exact log, "looks like a primary-key change" guesses are not needed
+    return entry, stats, ([] if tracked is not None else detector.warnings())

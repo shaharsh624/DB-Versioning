@@ -383,6 +383,7 @@ def _check_external_dependencies(conn, ns: int, schema: str, problems: list[str]
             UNION ALL SELECT 'pg_proc'::regclass, oid FROM pg_proc WHERE pronamespace = %(ns)s
             UNION ALL SELECT 'pg_trigger'::regclass, t.oid FROM pg_trigger t
                       JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = %(ns)s
+                      AND NOT (t.tgname IN ('pgv_track', 'pgv_track_truncate') AND EXISTS (SELECT 1 FROM pg_proc tp WHERE tp.oid = t.tgfoid AND tp.pronamespace = to_regnamespace('pgv_track')))
             UNION ALL SELECT 'pg_policy'::regclass, p.oid FROM pg_policy p
                       JOIN pg_class c ON c.oid = p.polrelid WHERE c.relnamespace = %(ns)s)
         SELECT DISTINCT (pg_identify_object(d.classid, d.objid, d.objsubid)).identity,
