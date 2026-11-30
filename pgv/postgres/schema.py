@@ -38,6 +38,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import psycopg
+from psycopg import sql
 
 from pgv.core.canonical import (
     canonical_json, parse_canonical, req_bool, req_int, req_list, req_str, require_fields,
@@ -83,9 +84,12 @@ class Index:
 class Table:
     name: str
     columns: tuple[Column, ...]   # in table order (attnum)
-    pk: tuple[str, ...]           # primary-key columns in key order (a plain str is accepted for one)
+    pk: tuple[str, ...]           # key columns in key order (a plain str is accepted for one)
     constraints: tuple[Constraint, ...]
     indexes: tuple[Index, ...]    # indexes that do NOT belong to a constraint
+    # Decision 55: a table WITHOUT a primary key, identified by the UNIQUE constraint (over NOT NULL
+    # columns) that the user chose with `pgv key set`; then `pk` holds that constraint's columns.
+    key_source: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.pk, str):
@@ -93,7 +97,10 @@ class Table:
 
     @property
     def key_kind(self) -> str:
-        """int | uuid | hash: how rows are identified and chunked (pgv/core/keys.py)."""
+        """int | uuid | hash: how rows are identified and chunked (pgv/core/keys.py).  A chosen
+        UNIQUE key is always "hash": it is the user's own data and is never renumbered."""
+        if self.key_source is not None:
+            return "hash"
         types = {c.name: c.type for c in self.columns}
         names = tuple(_TYPE_KIND_NAME.get(types[k], types[k]) for k in self.pk)
         if len(names) == 1 and names[0] in ("int2", "int4", "int8"):
@@ -173,7 +180,9 @@ def encode_schema(s: Schema) -> bytes:
                                     "identity": c.identity} for c in t.columns],
                        "constraints": [{"name": c.name, "kind": c.kind, "definition": c.definition}
                                        for c in t.constraints],
-                       "indexes": [{"name": i.name, "definition": i.definition} for i in t.indexes]}
+                       "indexes": [{"name": i.name, "definition": i.definition} for i in t.indexes],
+                       # only when used, so every other table keeps its exact bytes
+                       **({"key_source": t.key_source} if t.key_source is not None else {})}
                    for n, t in s.tables.items()},
     })
 
@@ -223,6 +232,7 @@ def decode_schema(blob: bytes) -> Schema:
                            req_bool(q["cycle"], "cycle"), owned, req_bool(q["identity"], "identity"))
     tables: dict[str, Table] = {}
     for n, t in require_fields(d["tables"], set(d["tables"]), "tables").items():
+        key_source = _opt_str(t.pop("key_source", None), "key source") if isinstance(t, dict) else None
         require_fields(t, {"pk", "columns", "constraints", "indexes"}, f"table {n}")
         cols = []
         for c in req_list(t["columns"], f"table {n} columns"):
@@ -248,7 +258,9 @@ def decode_schema(blob: bytes) -> Schema:
             raise ManifestFormatError(f"table {n}: a one-column primary key is written as a string")
         if not set(pk) <= {c.name for c in cols}:
             raise ManifestFormatError(f"table {n}: primary key {pk!r} is not made of its columns")
-        tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx))
+        if key_source == "":                 # it may name a constraint removed since (decision 55): kept as is
+            raise ManifestFormatError(f"table {n}: empty key source")
+        tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx), key_source)
     return Schema(req_str(d["name"], "schema name"), enums, seqs, tables, domains, objects)
 
 
@@ -259,9 +271,18 @@ def pin_search_path(conn: psycopg.Connection, schema: str) -> None:
     conn.execute("SELECT set_config('search_path', quote_ident(%s), true)", (schema,))
 
 
-def capture_schema(conn: psycopg.Connection, schema: str = "public") -> SchemaCapture:
+def chosen_keys_of(schema: Schema) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """table -> (UNIQUE constraint, its columns) for the tables keyed by a chosen constraint."""
+    return {n: (t.key_source, t.pk) for n, t in schema.tables.items() if t.key_source is not None}
+
+
+def capture_schema(conn: psycopg.Connection, schema: str = "public", *,
+                   chosen_keys: dict[str, tuple[str, tuple[str, ...]]] | None = None) -> SchemaCapture:
     """Describe `schema`.  Call inside the commit's REPEATABLE READ transaction
-    so the description matches the data read in the same transaction."""
+    so the description matches the data read in the same transaction.
+
+    `chosen_keys` (decision 55): for tables without a primary key, the UNIQUE constraint chosen
+    to identify their rows (table -> (constraint, columns))."""
     ensure_pinned(conn)
     row = conn.execute("SELECT oid FROM pg_namespace WHERE nspname = %s", (schema,)).fetchone()
     if row is None:
@@ -276,7 +297,7 @@ def capture_schema(conn: psycopg.Connection, schema: str = "public") -> SchemaCa
     enums = _capture_enums(conn, ns)
     domains = _capture_domains(conn, ns, problems, warnings)
     sequences = _capture_sequences(conn, ns, problems, warnings)
-    tables = _capture_tables(conn, ns, enums, problems, warnings)
+    tables = _capture_tables(conn, ns, schema, enums, problems, warnings, chosen_keys or {})
     objects = capture_objects(conn, ns, schema, set(domains), problems, warnings)
     for seq in sequences.values():
         if seq.owned_by and seq.owned_by[0] not in tables:
@@ -501,19 +522,82 @@ def _capture_sequences(conn, ns: int, problems: list[str], warnings: list[str]) 
     return out
 
 
-def _capture_tables(conn, ns: int, enums: dict[str, tuple[str, ...]],
-                    problems: list[str], warnings: list[str]) -> dict[str, Table]:
+def _capture_tables(conn, ns: int, schema: str, enums: dict[str, tuple[str, ...]],
+                    problems: list[str], warnings: list[str],
+                    chosen: dict[str, tuple[str, tuple[str, ...]]]) -> dict[str, Table]:
     tables: dict[str, Table] = {}
     rels = conn.execute("SELECT oid, relname FROM pg_class WHERE relnamespace = %s AND relkind = 'r' "
                         "ORDER BY relname", (ns,)).fetchall()
     for oid, name in rels:
         cols = _capture_columns(conn, oid, name, ns, enums, problems, warnings)
-        pk = _primary_key(conn, oid, name, problems)
+        pk = _primary_key(conn, oid)
+        source = None
+        if pk is None:
+            found = _chosen_key(conn, oid, schema, name, chosen.get(name), problems, warnings)
+            if found is not None:
+                pk, source = found
+        elif name in chosen:
+            warnings.append(f"table {name}: it has a primary key now, which identifies its rows from here on "
+                            f"(the chosen key {chosen[name][0]} is no longer used; record identities do not "
+                            f"carry over to the new key)")
         cons = _capture_constraints(conn, oid, name, ns, problems)
         idx = _capture_indexes(conn, oid, name, problems, warnings)
         if cols is not None and pk is not None:
-            tables[name] = Table(name, tuple(cols), pk, tuple(cons), tuple(idx))
+            tables[name] = Table(name, tuple(cols), pk, tuple(cons), tuple(idx), source)
     return tables
+
+
+def unique_key_candidates(conn, oid: int) -> dict[str, tuple[tuple[str, ...], bool]]:
+    """UNIQUE constraints of a table: name -> (columns in key order, every column NOT NULL)."""
+    return {name: (tuple(cols), bool(all_nn)) for name, cols, all_nn in conn.execute("""
+        SELECT con.conname, array_agg(a.attname::text ORDER BY k.ord), bool_and(a.attnotnull)
+        FROM pg_constraint con
+        CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+        WHERE con.conrelid = %s AND con.contype = 'u' GROUP BY con.conname ORDER BY con.conname""", (oid,))}
+
+
+def _chosen_key(conn, oid: int, schema: str, table: str, choice: tuple[str, tuple[str, ...]] | None,
+                problems: list[str], warnings: list[str]) -> tuple[tuple[str, ...], str] | None:
+    """The key of a table without a primary key (decision 55, with the user's amendment)."""
+    cands = unique_key_candidates(conn, oid)
+    if choice is None:
+        usable = [n for n, (_, nn) in cands.items() if nn]
+        problems.append(f"table {table}: has no primary key; " + (
+            f"choose a UNIQUE constraint to identify its rows with `pgv key set {table} CONSTRAINT` "
+            f"(usable: {', '.join(usable)})" if usable else
+            "and no UNIQUE constraint over NOT NULL columns that could identify its rows"))
+        return None
+    cname, cols = choice
+    if cands.get(cname) == (tuple(cols), True):
+        return tuple(cols), cname                      # the chosen constraint is intact
+    # The constraint was removed or changed: WARN (the user's amendment to decision 55), and keep
+    # identifying rows by the recorded columns only while the data still allows it.
+    what = ("was removed" if cname not in cands else
+            f"now covers ({', '.join(cands[cname][0])})" if cands[cname][0] != tuple(cols) else
+            "now allows NULL in one of its columns")
+    warnings.append(f"table {table}: the UNIQUE constraint {cname} chosen as its versioning key {what}. pgv keeps "
+                    f"identifying its rows by ({', '.join(cols)}) only while they stay unique and not NULL; "
+                    f"restore the constraint, or choose another one with `pgv key set {table} CONSTRAINT`")
+    present = {r[0] for r in conn.execute("SELECT attname::text FROM pg_attribute WHERE attrelid = %s "
+                                          "AND attnum > 0 AND NOT attisdropped", (oid,))}
+    if not set(cols) <= present:
+        problems.append(f"table {table}: a column of its chosen key ({', '.join(cols)}) no longer exists; "
+                        f"choose another key with `pgv key set {table} CONSTRAINT`")
+        return None
+    t = sql.Identifier(schema, table)
+    key = sql.SQL(", ").join(map(sql.Identifier, cols))
+    has_null = conn.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {} WHERE {})").format(
+        t, sql.SQL(" OR ").join(sql.SQL("{} IS NULL").format(sql.Identifier(c)) for c in cols))).fetchone()[0]
+    has_dup = conn.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {} GROUP BY {} HAVING count(*) > 1)").format(
+        t, key)).fetchone()[0]
+    if has_null or has_dup:
+        problems.append(f"table {table}: without its constraint {cname}, "
+                        + ("two rows now share a key" if has_dup else "a key column now holds NULL")
+                        + f" in ({', '.join(cols)}); pgv cannot tell those rows apart and will not guess. Fix "
+                          f"the data and restore the constraint, or choose another key")
+        return None
+    return tuple(cols), cname
 
 
 def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warnings) -> list[Column] | None:
@@ -567,7 +651,7 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
     return cols if ok else None
 
 
-def _primary_key(conn, oid: int, table: str, problems: list[str]) -> tuple[str, ...] | None:
+def _primary_key(conn, oid: int) -> tuple[str, ...] | None:
     rows = conn.execute("""
         SELECT array_agg(a.attname::text ORDER BY k.ord), array_agg(t.typname::text ORDER BY k.ord)
         FROM pg_constraint con
@@ -576,7 +660,6 @@ def _primary_key(conn, oid: int, table: str, problems: list[str]) -> tuple[str, 
         JOIN pg_type t ON t.oid = a.atttypid
         WHERE con.conrelid = %s AND con.contype = 'p' GROUP BY con.oid""", (oid,)).fetchall()
     if not rows:
-        problems.append(f"table {table}: has no primary key (tables without one are not supported yet)")
         return None
     names, _types = rows[0]
     # Any key made of supported column types works (decisions 44, 45): one integer column is

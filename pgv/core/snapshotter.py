@@ -122,7 +122,8 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
              max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
              identity_hints: dict[str, dict[int, UUID]] | None = None,
              progress: Callable[[str, int], None] | None = None, timeout: str | None = None,
-             slow_after: float = SLOW_CAPTURE_SECONDS, parent_commit: str | None = None) -> SnapshotResult:
+             slow_after: float = SLOW_CAPTURE_SECONDS, parent_commit: str | None = None,
+             chosen_keys: dict | None = None) -> SnapshotResult:
     """Capture `schema` into `store`.  Writes chunk and schema objects only;
     the caller writes the manifest/commit and publishes (see repository.py).
 
@@ -145,7 +146,7 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
     with consistent_read(conn):
         if timeout:
             conn.execute("SELECT set_config('statement_timeout', %s, true)", (timeout,))
-        cap = capture_schema(conn, schema)
+        cap = capture_schema(conn, schema, chosen_keys=chosen_keys)
         put = store.put(ObjectKind.SCHEMA, encode_schema(cap.schema))
         result = SnapshotResult(Manifest(put.hash), cap.schema, put.hash, list(cap.warnings))
         _count(result, put)

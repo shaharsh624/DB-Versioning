@@ -55,6 +55,9 @@ app.add_typer(worktree_app, name="worktree")
 track_app = typer.Typer(help="Exact identity tracking (opt-in): follow key changes, tell re-inserts apart.",
                         no_args_is_help=True)
 app.add_typer(track_app, name="track")
+key_app = typer.Typer(help="Tables without a primary key: choose the UNIQUE constraint that identifies "
+                             "their rows.", no_args_is_help=True)
+app.add_typer(key_app, name="key")
 remote_app = typer.Typer(help="Remote repositories (an object store plus a metadata database).",
                          no_args_is_help=True)
 app.add_typer(remote_app, name="remote")
@@ -300,7 +303,8 @@ def diff_cmd(old: Optional[str] = typer.Argument(None, help="Commit or branch (d
             if base is None:
                 raise cfgmod.ConfigError("nothing to compare with: this branch has no commits yet (try `pgv status`)")
             parent = load_commit(ctx.repo.store, w.base_commit).manifest if w.base_commit else None
-            with connect(dsn) as conn, working_side(conn, ctx.repo.store, ctx.repo.info.schema_name, parent) as live:
+            with connect(dsn) as conn, working_side(conn, ctx.repo.store, ctx.repo.info.schema_name, parent,
+                                                    ctx.repo.chosen_keys(w.base_commit)) as live:
                 d = diff(commit_side(ctx.repo.store, base), live, **opts)
         for line in render_diff(d, rows=limit, stat=stat):
             typer.echo(line)
@@ -517,6 +521,35 @@ def worktree_remove(target: str = typer.Argument(..., help="Branch whose working
     def run() -> None:
         ctx = Ctx(meta, server)
         typer.echo(ctx.workspace().remove(target, force=force, current=ctx.branch))
+    _guard(run)
+
+
+# -- keys for tables without a primary key (decision 55) --------------------------------
+
+@key_app.command("set")
+def key_set(table: str = typer.Argument(...), constraint: str = typer.Argument(..., help="A UNIQUE constraint "
+                                                                                           "over NOT NULL columns."),
+            server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Identify the rows of a table without a primary key by one of its UNIQUE constraints."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        _, dsn = ctx.workspace().bound_dsn(ctx.branch)
+        cols = ctx.repo.choose_key(dsn, table, constraint)
+        typer.echo(f"table {table} will be identified by {constraint} ({', '.join(cols)}) from the next commit. "
+                   f"If that constraint is later removed or changed, every commit and status will warn you")
+    _guard(run)
+
+
+@key_app.command("list")
+def key_list(meta: Optional[str] = MetaOpt) -> None:
+    """Show the keys chosen for tables without a primary key."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        chosen = ctx.repo.meta.chosen_keys(ctx.repo.id)
+        for table, (constraint, cols) in chosen.items():
+            typer.echo(f"{table:30} {constraint} ({', '.join(cols)})")
+        if not chosen:
+            typer.echo("no keys chosen (every versioned table has a primary key)")
     _guard(run)
 
 

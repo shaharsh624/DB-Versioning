@@ -163,7 +163,19 @@ ALTER TABLE pgv_meta.repositories ADD COLUMN encryption_check text;
 ALTER TABLE pgv_meta.remotes ADD COLUMN encrypted boolean NOT NULL DEFAULT false;
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5)    # MIGRATIONS[i] brings the database to version i + 1
+_V6 = r"""
+-- Phase 4f: tables without a primary key, identified by a UNIQUE constraint the user chose
+-- (decision 55). Each commit also records the choice in its schema object.
+CREATE TABLE pgv_meta.chosen_keys (
+    repository_id  uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    table_name     text NOT NULL,
+    constraint_name text NOT NULL,
+    columns        text[] NOT NULL,
+    PRIMARY KEY (repository_id, table_name)
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)
@@ -308,6 +320,19 @@ class MetadataStore:
         if row is None:
             raise RepositoryError(f"no repository named {name!r}")
         return RepositoryInfo(*row)
+
+    def set_chosen_key(self, repo: UUID, table: str, constraint: str, columns: tuple[str, ...]) -> None:
+        with self._connect() as c:
+            c.execute("INSERT INTO pgv_meta.chosen_keys (repository_id, table_name, constraint_name, columns) "
+                      "VALUES (%s, %s, %s, %s) ON CONFLICT (repository_id, table_name) DO UPDATE "
+                      "SET constraint_name = excluded.constraint_name, columns = excluded.columns",
+                      (repo, table, constraint, list(columns)))
+
+    def chosen_keys(self, repo: UUID) -> dict[str, tuple[str, tuple[str, ...]]]:
+        with self._connect() as c:
+            return {t: (k, tuple(cols)) for t, k, cols in c.execute(
+                "SELECT table_name, constraint_name, columns FROM pgv_meta.chosen_keys WHERE repository_id = %s "
+                "ORDER BY table_name", (repo,))}
 
     def set_tracking(self, repo: UUID, on: bool) -> None:
         with self._connect() as c:

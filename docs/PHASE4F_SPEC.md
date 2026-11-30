@@ -137,3 +137,14 @@ a key check value (metadata migration v5). Tested against a real folder remote: 
 clone), no row text and no normal object name on the remote, wrong / missing / unexpected key refused, a
 flipped bit and two swapped objects detected, a retried push writes nothing, a remote that already holds
 unencrypted commits cannot be switched to encrypted. Not tested against S3 (no S3 server, as in 4e).
+
+**F4 (decision 55, with your amendment).** `pgv key set TABLE CONSTRAINT` (and `pgv key list`) records the choice
+in the metadata (migration v6); every commit records it in the schema object (`key_source`, written only when
+used). The choice must be a UNIQUE constraint whose columns are all NOT NULL, on a table without a primary key.
+A chosen key is a "hash" key: never renumbered. When the chosen constraint is later **removed or changed**
+(renamed away, other columns, a column now nullable), every commit and `status` warns, naming the table and
+the constraint; pgv keeps identifying rows by the recorded columns while they are still unique and not NULL,
+and refuses the commit as soon as two rows share a key or a key column holds NULL. A table that gains a primary
+key is reported (identities do not carry over to the new key). A key-less table without a choice is refused
+with the list of usable constraints. Tested: round trip, identities kept, merge (including a natural-key
+collision), every warning and refusal above; 7 planted bugs.

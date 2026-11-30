@@ -42,7 +42,7 @@ from pgv.errors import RepositoryError
 from pgv.postgres.connection import ensure_pinned
 from pgv.postgres.ddl import post_data, pre_data
 from pgv.postgres.objects import ordered
-from pgv.postgres.schema import capture_schema, encode_schema, pin_search_path
+from pgv.postgres.schema import capture_schema, chosen_keys_of, encode_schema, pin_search_path
 from pgv.storage.object_store import ObjectStore
 
 DEFAULT_LOCK_TIMEOUT = "5s"
@@ -75,7 +75,7 @@ class ResetResult:
 
 
 def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connection, *,
-                   lock_timeout: str = DEFAULT_LOCK_TIMEOUT) -> ResetResult:
+                   lock_timeout: str = DEFAULT_LOCK_TIMEOUT, chosen_keys: dict | None = None) -> ResetResult:
     ensure_pinned(conn)
     loaded = load_commit(store, commit_hash)
     schema, manifest = loaded.schema, loaded.manifest
@@ -86,7 +86,8 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
             conn.execute("SELECT set_config('lock_timeout', %s, true)", (lock_timeout,))
             tracking.suspend(conn)                  # pgv's own writes are not changes to track
             pin_search_path(conn, ns)
-            current = capture_schema(conn, ns).schema          # refuses if the database holds unsupported objects
+            known = {**(chosen_keys or {}), **chosen_keys_of(schema)}      # keys chosen for key-less tables
+            current = capture_schema(conn, ns, chosen_keys=known).schema   # refuses unsupported objects
             if encode_schema(current) == loaded.schema_blob:
                 mode = "reload"
                 late = [o for o in ordered(schema.objects, "after data")
