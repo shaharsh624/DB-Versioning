@@ -188,3 +188,18 @@ permission refusal looked like a missing object. Tests: push/clone/partial clone
 protection, interrupted push, forged uploads, incomplete commits, non-fast-forward, a dishonest network flipping a
 byte; 9 planted bugs. Honest limit: objects travel one request each (batched only for "which are missing"); fine
 for small teams, slow for very large first clones.
+
+**5c (decisions 63, 64).** API (`pgv/server/browse.py`): log (newest first, every ancestor once), commit detail,
+diff, compare (merge base, ahead/behind, diff from the merge base), verify. Row values are removed by the server
+for readers without `view_data`: changed rows appear by record identity plus the names of the changed columns,
+never a value or a key. A commit or branch must belong to the repository named in the URL (the store is shared).
+Web UI (`web/`, React 18 + TypeScript + Vite + Mantine 7 + React Router + TanStack Query): sign-in, repositories,
+branch history, commit page with its diff, branch comparison; built to `web/dist` and served by the pgv server
+itself with a strict Content-Security-Policy (only its own scripts, no framing). The CSRF token lives in the
+tab's session storage; the session cookie is HttpOnly. Tests: API tests that request every read endpoint as a
+reader without `view_data` and search the answers for planted values and keys; Vitest component tests; a real
+browser (Playwright, Chromium) against a real server on real PostgreSQL: browse with values, browse with values
+hidden, wrong password. **Bug found by the browser test and fixed:** "Sign out" ended the session on the server
+but the page stayed on the signed-in view. 4 planted bugs (the TypeScript code is covered by the component and
+browser tests, not by planted bugs, which would need a rebuild per bug).
+To build the UI: `cd web; npm install; npm run build` (the server serves it when `web/dist` exists).

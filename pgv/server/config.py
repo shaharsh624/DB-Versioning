@@ -39,6 +39,7 @@ class ServerConfig:
     tls_key: str | None = None
     encrypt_at_rest: bool = True
     session_hours: int = 12
+    web_dir: str | None = None              # the built web UI (web/dist); found next to pgv when not set
 
     @property
     def tls(self) -> bool:

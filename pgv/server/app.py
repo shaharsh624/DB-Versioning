@@ -100,6 +100,10 @@ def create_app(cfg: ServerConfig) -> FastAPI:
         response.headers["Referrer-Policy"] = "no-referrer"
         if request.url.path.startswith(API):
             response.headers["Cache-Control"] = "no-store"
+        else:                                     # the web UI: only its own scripts, no framing
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         return response
 
     @app.exception_handler(PgvError)
@@ -260,9 +264,31 @@ def create_app(cfg: ServerConfig) -> FastAPI:
     def audit_log(limit: int = 200, who: User = Depends(admin_required)):
         return accounts.audit_entries(min(max(limit, 1), 1000))
 
-    from pgv.server import transfer
+    from pgv.server import browse, transfer
     app.include_router(transfer.router(app))
+    app.include_router(browse.router(app))
+    _serve_web(app, cfg)
     return app
+
+
+def _serve_web(app: FastAPI, cfg: ServerConfig) -> None:
+    """The React app (decision 63): its files, and index.html for every other non-API path (the app
+    routes in the browser)."""
+    from pathlib import Path
+
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+    web = Path(cfg.web_dir) if cfg.web_dir else Path(__file__).resolve().parents[2] / "web" / "dist"
+    index = web / "index.html"
+    if not index.is_file():
+        return                                    # API only (the UI is not built)
+    app.mount("/assets", StaticFiles(directory=web / "assets"), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def spa(path: str):
+        if path.startswith("api/"):
+            raise HTTPException(404, "no such API endpoint")
+        return FileResponse(index)
 
 
 def serve(cfg: ServerConfig) -> None:                          # pragma: no cover - exercised by hand
