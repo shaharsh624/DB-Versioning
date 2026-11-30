@@ -238,7 +238,47 @@ CREATE TABLE pgv_meta.branch_protection (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8)    # MIGRATIONS[i] brings the database to version i + 1
+_V9 = r"""
+-- Phase 5d: merge requests (decision 65). A preview stores only each conflict's kind, table, record
+-- identity and columns: never values or keys (they can be data); details are recomputed for readers
+-- allowed to see data.
+CREATE TABLE pgv_meta.merge_requests (
+    id              bigserial PRIMARY KEY,
+    repository_id   uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    source          text NOT NULL,
+    target          text NOT NULL,
+    title           text NOT NULL CHECK (title <> ''),
+    description     text NOT NULL DEFAULT '',
+    author_id       bigint NOT NULL REFERENCES pgv_meta.users (id),
+    state           text NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'merged', 'closed')),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    merged_commit   text,
+    preview_status  text CHECK (preview_status IN ('running', 'clean', 'conflicts', 'failed')),
+    preview_source  text,
+    preview_target  text,
+    preview_conflicts jsonb,
+    preview_error   text,
+    merge_status    text CHECK (merge_status IN ('running', 'failed')),
+    merge_error     text,
+    CHECK (source <> target)
+);
+CREATE TABLE pgv_meta.mr_approvals (
+    mr_id        bigint NOT NULL REFERENCES pgv_meta.merge_requests (id),
+    user_id      bigint NOT NULL REFERENCES pgv_meta.users (id),
+    source_head  text NOT NULL,                 -- an approval counts only for the head it was given on
+    at           timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (mr_id, user_id, source_head)
+);
+CREATE TABLE pgv_meta.mr_comments (
+    id      bigserial PRIMARY KEY,
+    mr_id   bigint NOT NULL REFERENCES pgv_meta.merge_requests (id),
+    user_id bigint NOT NULL REFERENCES pgv_meta.users (id),
+    body    text NOT NULL CHECK (body <> '' AND length(body) <= 20000),
+    at      timestamptz NOT NULL DEFAULT now()
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)

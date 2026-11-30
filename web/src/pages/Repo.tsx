@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, short, type CommitInfo, type Refs } from "../api";
+import { MergeRequestList } from "./MergeRequests";
 
 export function Repo() {
   const { repo = "" } = useParams();
@@ -28,6 +29,8 @@ export function Repo() {
           {current && refs.data?.protected[current] !== undefined && <Badge mt="lg" color="orange">protected</Badge>}
         </Group>
       )}
+      <MergeRequestList repo={repo} />
+      <Title order={3}>History</Title>
       {log.isLoading && <Loader />}
       <Table striped withTableBorder>
         <Table.Thead><Table.Tr><Table.Th>commit</Table.Th><Table.Th>message</Table.Th><Table.Th>author</Table.Th><Table.Th>time (UTC)</Table.Th></Table.Tr></Table.Thead>

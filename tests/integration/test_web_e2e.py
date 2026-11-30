@@ -35,7 +35,7 @@ def live(create_database, tmp_path, monkeypatch):
         pytest.skip("the web UI is not built (cd web; npm run build)")
     if shutil.which("npx") is None:
         pytest.skip("Node.js is not installed")
-    w = make_server(create_database, tmp_path, monkeypatch, users=[
+    w = make_server(create_database, tmp_path, monkeypatch, scratch=True, users=[
         ("alice", {"shop": ("write", True)}), ("dana", {"shop": ("read", False)}), ("erin", {"shop": ("read", True)})])
     port = _free_port()
     server = uvicorn.Server(uvicorn.Config(w.app, host="127.0.0.1", port=port, log_level="warning"))
@@ -52,6 +52,11 @@ def live(create_database, tmp_path, monkeypatch):
                                  "INSERT INTO person SELECT i, 'n' || i FROM generate_series(1, 50) i",
                                  f"{url}/api/v1/repos/shop")
     rm.push(repo, "origin", "main")
+    repo.meta.create_branch(repo.id, "feature", repo.head("main"))
+    run(source, "UPDATE person SET note = 'from feature' WHERE id = 20")
+    repo.commit(source, "feature work", "dev", branch="feature")
+    rm.push(repo, "origin", "feature")
+    run(source, "UPDATE person SET note = 'n20' WHERE id = 20")
     run(source, f"UPDATE person SET note = '{SECRET}' WHERE id = 7")
     ws.commit("main", "change the secret", "dev")
     rm.push(repo, "origin", "main")
