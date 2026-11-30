@@ -47,21 +47,21 @@ def _aesgcm():
     return AESGCM
 
 
-def load_master_key() -> bytes:
+def load_master_key(file_env: str = KEY_FILE_ENV, key_env: str = KEY_ENV) -> bytes:
     """The master key from the environment (a key file, or the key itself), never from pgv's records."""
-    path = os.environ.get(KEY_FILE_ENV)
+    path = os.environ.get(file_env)
     text = None
     if path:
         try:
             text = open(path, encoding="ascii").read().strip()
         except OSError as exc:
-            raise RepositoryError(f"cannot read the encryption key file named by {KEY_FILE_ENV} "
+            raise RepositoryError(f"cannot read the encryption key file named by {file_env} "
                                   f"({type(exc).__name__})") from None
-    elif os.environ.get(KEY_ENV):
-        text = os.environ[KEY_ENV].strip()
+    elif os.environ.get(key_env):
+        text = os.environ[key_env].strip()
     if text is None:
-        raise RepositoryError(f"this remote is encrypted: set {KEY_FILE_ENV} (a file holding the key) "
-                              f"or {KEY_ENV}")
+        raise RepositoryError(f"an encryption key is needed: set {file_env} (a file holding the key) "
+                              f"or {key_env}")
     try:
         key = bytes.fromhex(text)
     except ValueError:

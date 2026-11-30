@@ -175,7 +175,60 @@ CREATE TABLE pgv_meta.chosen_keys (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6)    # MIGRATIONS[i] brings the database to version i + 1
+_V7 = r"""
+-- Phase 5a: the team server (decisions 59, 60). Secrets are never stored: passwords as Argon2id
+-- hashes, tokens and sessions as SHA-256 of a random secret. The audit log never holds row values.
+CREATE TABLE pgv_meta.users (
+    id            bigserial PRIMARY KEY,
+    username      text NOT NULL UNIQUE CHECK (username ~ '^[A-Za-z0-9_.-]{1,64}$'),
+    password_hash text NOT NULL,
+    is_admin      boolean NOT NULL DEFAULT false,
+    disabled      boolean NOT NULL DEFAULT false,
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE pgv_meta.tokens (
+    id           bigserial PRIMARY KEY,
+    user_id      bigint NOT NULL REFERENCES pgv_meta.users (id),
+    name         text NOT NULL CHECK (name <> ''),
+    secret_hash  text NOT NULL UNIQUE,
+    prefix       text NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz,
+    last_used_at timestamptz,
+    revoked      boolean NOT NULL DEFAULT false
+);
+CREATE TABLE pgv_meta.sessions (
+    secret_hash  text PRIMARY KEY,
+    user_id      bigint NOT NULL REFERENCES pgv_meta.users (id),
+    csrf         text NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL
+);
+CREATE TABLE pgv_meta.permissions (
+    user_id       bigint NOT NULL REFERENCES pgv_meta.users (id),
+    repository_id uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    role          text NOT NULL CHECK (role IN ('read', 'write', 'admin')),
+    view_data     boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (user_id, repository_id)
+);
+CREATE TABLE pgv_meta.audit (
+    id          bigserial PRIMARY KEY,
+    at          timestamptz NOT NULL DEFAULT now(),
+    user_id     bigint,
+    username    text,
+    action      text NOT NULL,
+    target      text,
+    outcome     text NOT NULL CHECK (outcome IN ('ok', 'denied', 'failed')),
+    remote_addr text
+);
+CREATE INDEX audit_login_failures ON pgv_meta.audit (username, at) WHERE action = 'login' AND outcome <> 'ok';
+CREATE TABLE pgv_meta.server_settings (
+    name  text PRIMARY KEY,
+    value text NOT NULL
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)

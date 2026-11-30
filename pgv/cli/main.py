@@ -55,6 +55,8 @@ app.add_typer(worktree_app, name="worktree")
 track_app = typer.Typer(help="Exact identity tracking (opt-in): follow key changes, tell re-inserts apart.",
                         no_args_is_help=True)
 app.add_typer(track_app, name="track")
+server_app = typer.Typer(help="The team server (Phase 5).", no_args_is_help=True)
+app.add_typer(server_app, name="server")
 key_app = typer.Typer(help="Tables without a primary key: choose the UNIQUE constraint that identifies "
                              "their rows.", no_args_is_help=True)
 app.add_typer(key_app, name="key")
@@ -521,6 +523,40 @@ def worktree_remove(target: str = typer.Argument(..., help="Branch whose working
     def run() -> None:
         ctx = Ctx(meta, server)
         typer.echo(ctx.workspace().remove(target, force=force, current=ctx.branch))
+    _guard(run)
+
+
+# -- team server (Phase 5) ---------------------------------------------------------------
+
+ConfigOpt = typer.Option(..., "--config", help="The server's configuration file (server.toml).")
+
+
+@app.command()
+def serve(config: Path = ConfigOpt) -> None:
+    """Run the team server (needs pgv[server])."""
+    def run() -> None:
+        from pgv.server.app import serve as run_server
+        from pgv.server.config import load
+        cfg = load(config)
+        typer.echo(f"pgv server on {'https' if cfg.tls else 'http'}://{cfg.host}:{cfg.port}")
+        run_server(cfg)
+    _guard(run)
+
+
+@server_app.command("create-admin")
+def server_create_admin(config: Path = ConfigOpt,
+                        username: str = typer.Option(..., "--username")) -> None:
+    """Create the first server administrator (password from PGV_ADMIN_PASSWORD, or asked for)."""
+    def run() -> None:
+        import os
+        from pgv.server.accounts import Accounts
+        from pgv.server.config import load
+        cfg = load(config)
+        password = os.environ.get("PGV_ADMIN_PASSWORD") or getpass.getpass("password for the new administrator: ")
+        meta = MetadataStore(cfg.metadata_dsn)
+        meta.migrate()
+        Accounts(meta).create_user(username, password, is_admin=True)
+        typer.echo(f"created server administrator {username!r}")
     _guard(run)
 
 
