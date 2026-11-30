@@ -29,7 +29,7 @@ from pgv.core.schema_merge import merge_schemas
 from pgv.core.worktrees import Workspace
 from pgv.errors import BranchMovedError, PgvError, RepositoryError
 from pgv.merge.merger import MergeConflictsError, merge_heads
-from pgv.merge.three_way import plan_merge
+from pgv.merge.three_way import RESOLVABLE, Resolution, ResolutionError, plan_merge
 from pgv.server.accounts import User, at_least
 from pgv.server.transfer import protected
 
@@ -41,15 +41,28 @@ class NewMR(BaseModel):
     description: str = Field(default="", max_length=20000)
 
 
+class SetResolution(BaseModel):
+    table: str = Field(min_length=1, max_length=200)
+    record: str = Field(min_length=1, max_length=64)
+    choice: str
+    values: dict[str, str | None] | None = None
+
+
+class DropResolution(BaseModel):
+    table: str
+    record: str
+
+
 class NewComment(BaseModel):
     body: str = Field(min_length=1, max_length=20000)
 
 
 def _conflict_shape(c) -> dict:
     """What may be stored and shown to every reader: no detail text, no keys, no values."""
-    return {"kind": getattr(c, "kind", None) or getattr(c, "what", "conflict"), "table": getattr(c, "table", None)
+    kind = getattr(c, "kind", None) or getattr(c, "what", "conflict")
+    return {"kind": kind, "table": getattr(c, "table", None)
             or getattr(c, "name", None), "record": str(c.record) if getattr(c, "record", None) else None,
-            "columns": list(getattr(c, "columns", ()) or ())}
+            "columns": list(getattr(c, "columns", ()) or ()), "choices": list(RESOLVABLE.get(kind, ()))}
 
 
 def router(app) -> APIRouter:
@@ -61,6 +74,12 @@ def router(app) -> APIRouter:
 
     def addr(request: Request) -> str | None:
         return request.client.host if request.client else None
+
+    def resolutions_of(mr_id: int) -> dict:
+        with meta._connect() as c:
+            rows = c.execute("SELECT table_name, record, choice, sealed_values FROM pgv_meta.mr_resolutions "
+                             "WHERE mr_id = %s", (mr_id,)).fetchall()
+        return {(t, r): Resolution(ch, st.sealer.unseal(v) if v else None) for t, r, ch, v in rows}
 
     def repository(repo: str) -> Repository:
         return Repository(meta, store, meta.get_repository(repo))
@@ -139,7 +158,8 @@ def router(app) -> APIRouter:
                 update(mr_id, preview_status="clean", preview_conflicts=[], preview_error=None)    # fast-forward
             else:
                 res = merge_heads(rp, scratch_ws(rp), mr["target"], target_head, source_head,
-                                  source_label=mr["source"], author="pgv server", dry_run=True)
+                                  source_label=mr["source"], author="pgv server", dry_run=True,
+                                  resolutions=resolutions_of(mr_id))
                 shapes = [_conflict_shape(c) for c in res.conflicts]
                 update(mr_id, preview_status="conflicts" if shapes else "clean", preview_conflicts=shapes,
                        preview_error=None)
@@ -156,7 +176,7 @@ def router(app) -> APIRouter:
                 merged = source_head
             else:
                 res = merge_heads(rp, scratch_ws(rp), mr["target"], target_head, source_head,
-                                  source_label=mr["source"], author=username,
+                                  source_label=mr["source"], author=username, resolutions=resolutions_of(mr_id),
                                   message=f"Merge request #{mr_id}: {mr['title']}\n\nMerge {mr['source']} into "
                                           f"{mr['target']}")
                 merged = res.commit
@@ -223,14 +243,69 @@ def router(app) -> APIRouter:
         base = Ancestry(store).merge_base(target_head, source_head)
         b, o, t = (commit_side(store, h) for h in (base, target_head, source_head))
         merged, schema_conflicts = merge_schemas(b.schema, o.schema, t.schema)
-        found = schema_conflicts if schema_conflicts else plan_merge(b, o, t, merged).conflicts
+        error = None
+        try:                                              # what remains once the stored resolutions are applied
+            found = schema_conflicts if schema_conflicts else plan_merge(b, o, t, merged,
+                                                                         resolutions=resolutions_of(mr_id)).conflicts
+        except ResolutionError as exc:
+            found, error = (schema_conflicts or plan_merge(b, o, t, merged).conflicts), str(exc)
         out = []
         for c in found:
             item = _conflict_shape(c)
             if g.view_data:
                 item["detail"] = str(c)
             out.append(item)
-        return {"view_data": g.view_data, "conflicts": out, "source_head": source_head, "target_head": target_head}
+        return {"view_data": g.view_data, "conflicts": out, "source_head": source_head, "target_head": target_head,
+                "resolution_error": error}
+
+    @r.get("/{mr_id}/resolutions")
+    def list_resolutions(repo: str, mr_id: int, request: Request, who: User = Depends(user_required)):
+        g = require(who, repo, "read", request)
+        row(repo, mr_id)
+        with meta._connect() as c:
+            rows = c.execute("""
+                SELECT r.table_name, r.record, r.choice, r.sealed_values, u.username, r.at
+                FROM pgv_meta.mr_resolutions r JOIN pgv_meta.users u ON u.id = r.user_id
+                WHERE r.mr_id = %s ORDER BY r.table_name, r.record""", (mr_id,)).fetchall()
+        return [{"table": t, "record": rec, "choice": ch, "by": u, "at": at.isoformat(),
+                 **({"values": st.sealer.unseal(v) if v else None} if g.view_data else {})}
+                for t, rec, ch, v, u, at in rows]
+
+    @r.put("/{mr_id}/resolutions")
+    def set_resolution(repo: str, mr_id: int, body: SetResolution, request: Request,
+                       who: User = Depends(user_required)):
+        g = require(who, repo, "write", request)
+        mr = row(repo, mr_id)
+        if mr["state"] != "open":
+            raise HTTPException(400, f"the request is {mr['state']}")
+        if body.choice not in ("ours", "theirs", "edit", "drop", "restore"):
+            raise HTTPException(400, "choice must be ours, theirs, edit, drop or restore")
+        if (body.choice == "edit") != (body.values is not None):
+            raise HTTPException(400, "values go with the edit choice, and only with it")
+        if body.values is not None and not g.view_data:
+            raise HTTPException(403, "typing row values needs the view_data permission")
+        with meta._connect() as c:
+            c.execute("""
+                INSERT INTO pgv_meta.mr_resolutions (mr_id, table_name, record, choice, sealed_values, user_id)
+                VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (mr_id, table_name, record) DO UPDATE
+                SET choice = excluded.choice, sealed_values = excluded.sealed_values, user_id = excluded.user_id,
+                    at = now()""", (mr_id, body.table, body.record, body.choice,
+                                    st.sealer.seal(body.values) if body.values is not None else None, who.id))
+        update(mr_id, preview_status=None)                # the preview no longer describes this merge
+        accounts.audit("mr.resolve", "ok", user=who, target=f"{repo}#{mr_id}:{body.table}:{body.choice}",
+                       remote_addr=addr(request))
+        return {"ok": True}
+
+    @r.delete("/{mr_id}/resolutions")
+    def drop_resolution(repo: str, mr_id: int, body: DropResolution, request: Request,
+                        who: User = Depends(user_required)):
+        require(who, repo, "write", request)
+        row(repo, mr_id)
+        with meta._connect() as c:
+            c.execute("DELETE FROM pgv_meta.mr_resolutions WHERE mr_id = %s AND table_name = %s AND record = %s",
+                      (mr_id, body.table, body.record))
+        update(mr_id, preview_status=None)
+        return {"ok": True}
 
     @r.post("/{mr_id}/preview", status_code=202)
     def preview(repo: str, mr_id: int, tasks: BackgroundTasks, request: Request, who: User = Depends(user_required)):

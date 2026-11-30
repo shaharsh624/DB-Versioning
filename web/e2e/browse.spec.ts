@@ -56,3 +56,21 @@ test("a writer opens a merge request, sees a clean preview and merges it", async
   await page.getByRole("button", { name: "Merge", exact: true }).click();
   await expect(page.getByText("Merged", { exact: true })).toBeVisible();
 });
+
+test("a writer resolves a conflict in the browser, then merges", async ({ page }) => {
+  await signIn(page, "alice");
+  await page.getByRole("link", { name: "shop" }).click();
+  await page.getByRole("link", { name: "New merge request" }).click();
+  await page.getByRole("textbox", { name: "Merge", exact: true }).click();
+  await page.getByRole("option", { name: "clash" }).click();
+  await page.getByLabel("Title").fill("Clashing notes");
+  await page.getByRole("button", { name: "Open merge request" }).click();
+  await expect(page.getByText("modify/modify", { exact: true })).toBeVisible();
+  await page.getByText("theirs", { exact: true }).click();
+  await page.getByRole("button", { name: "Save resolution" }).click();
+  await expect(page.getByText("Every conflict has a resolution")).toBeVisible();
+  await page.getByRole("button", { name: "Run preview" }).click();
+  await expect(page.getByText("clean", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Merge", exact: true }).click();
+  await expect(page.getByText("Merged", { exact: true })).toBeVisible();
+});

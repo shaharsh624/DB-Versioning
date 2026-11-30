@@ -402,22 +402,34 @@ def merge(source: str = typer.Argument(..., help="Branch or commit to merge into
           dry_run: bool = typer.Option(False, "--dry-run", help="Check everything, publish nothing."),
           max_rows: int = typer.Option(DEFAULT_DIFF_ROW_LIMIT, "--max-rows",
                                        help="Stop if more changed rows than this would be held in memory."),
+          resolutions: Optional[Path] = typer.Option(None, "--resolutions", help="A JSON file resolving conflicts one "
+                                                     "by one (see `pgv merge --help` and docs/PHASE5_SPEC.md 5e)."),
           server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
     """Merge another branch into this folder's branch (three-way, by record identity)."""
     def run() -> None:
         if prefer not in (None, "ours", "theirs"):
             raise cfgmod.ConfigError("--prefer must be 'ours' or 'theirs'")
+        import json
+        from pgv.merge.three_way import resolutions_from_json
+        res = None
+        if resolutions is not None:
+            try:
+                res = resolutions_from_json(json.loads(resolutions.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as exc:
+                raise cfgmod.ConfigError(f"cannot read {resolutions} ({type(exc).__name__})") from None
         ctx = Ctx(meta, server)
         try:
             r = merge_into(ctx.workspace(), ctx.branch, source, author=author or getpass.getuser(), message=message,
-                           prefer=prefer, no_ff=no_ff, dry_run=dry_run, limit=max_rows)
+                           prefer=prefer, no_ff=no_ff, dry_run=dry_run, limit=max_rows, resolutions=res)
         except MergeConflictsError as exc:
             typer.echo(f"merge stopped: {len(exc.conflicts)} conflict(s), nothing was published:", err=True)
             for c in exc.conflicts:
-                typer.echo(f"  - {c}", err=True)
-            if any(getattr(c, "kind", "") in ("modify/modify", "delete/modify") for c in exc.conflicts):
-                typer.echo("  row conflicts can be resolved with --prefer ours|theirs; constraint conflicts need a "
-                           "fix on one of the branches", err=True)
+                rec = f" [record {c.record}]" if getattr(c, "record", None) else ""
+                typer.echo(f"  - {c}{rec}", err=True)
+            if any(getattr(c, "record", None) for c in exc.conflicts):
+                typer.echo("  row conflicts can be resolved all at once with --prefer ours|theirs, or one by one with "
+                           "--resolutions FILE (table + record above, and a choice); constraint conflicts need a fix on "
+                           "one of the branches", err=True)
             raise typer.Exit(EXIT_REFUSED)
         if r.kind == "dry run":
             typer.echo(f"dry run: {len(r.conflicts)} conflict(s), {len(r.remaps)} record(s) would be renumbered"

@@ -81,7 +81,8 @@ def test_conflicts_block_the_merge_and_their_details_need_view_data(world):
     s = state(world, m)
     assert s["preview_status"] == "conflicts" and not s["can_merge"]
     assert s["preview_conflicts"] == [{"kind": "modify/modify", "table": "public.staff",
-                                       "record": s["preview_conflicts"][0]["record"], "columns": ["city"]}]
+                                       "record": s["preview_conflicts"][0]["record"], "columns": ["city"],
+                                       "choices": ["ours", "theirs", "edit"]}]
     assert world.post("alice", f"/api/v1/repos/shop/merge-requests/{m}/merge").status_code == 409
     detailed = world.get("alice", f"/api/v1/repos/shop/merge-requests/{m}/conflicts").json()
     assert "detail" in detailed["conflicts"][0]

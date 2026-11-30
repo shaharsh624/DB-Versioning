@@ -31,15 +31,47 @@ class ServerState:
     meta: MetadataStore
     accounts: Accounts
     store: object                         # the server's object store (encrypted at rest, decision 61)
+    sealer: object = None                 # seals row values kept in the metadata database (5e)
+
+
+class Sealer:
+    """Seals small JSON values (a resolution's edited values) with the server's key before they go into
+    the metadata database: AES-256-GCM, random nonce, a key derived for this purpose only.  Without
+    at-rest encryption (encrypt_at_rest = false) the values are stored as they are, as is everything else."""
+
+    def __init__(self, master: bytes | None) -> None:
+        self.aead = None
+        if master is not None:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            from pgv.storage.encrypted import _derive
+            self.aead = AESGCM(_derive(master, b"metadata values"))
+
+    def seal(self, value) -> str:
+        import base64
+        import json
+        import os
+        raw = json.dumps(value).encode("utf-8")
+        if self.aead is None:
+            return "p1:" + raw.decode("utf-8")
+        nonce = os.urandom(12)
+        return "e1:" + base64.b64encode(nonce + self.aead.encrypt(nonce, raw, b"pgv metadata value")).decode("ascii")
+
+    def unseal(self, text: str):
+        import base64
+        import json
+        if text.startswith("p1:"):
+            return json.loads(text[3:])
+        data = base64.b64decode(text[3:])
+        return json.loads(self.aead.decrypt(data[:12], data[12:], b"pgv metadata value"))
 
 
 def open_server_store(cfg: ServerConfig, accounts: Accounts):
-    """The object store, wrapped in the server's own encryption (decision 61); a wrong key is refused
-    at start-up, before anything is read or written."""
+    """(object store, master key): the store wrapped in the server's own encryption (decision 61); a wrong
+    key is refused at start-up, before anything is read or written."""
     from pgv.core.remote import open_store
     raw = open_store(cfg.store)
     if not cfg.encrypt_at_rest:
-        return raw
+        return raw, None
     from pgv.storage.encrypted import EncryptedStore, key_check_value, load_master_key
     key = load_master_key(KEY_FILE_ENV, KEY_ENV)
     check = key_check_value(key)
@@ -48,7 +80,7 @@ def open_server_store(cfg: ServerConfig, accounts: Accounts):
         accounts.set_setting("encryption_check", check)
     elif known != check:
         raise RepositoryError("the server encryption key does not match the one this server's data was written with")
-    return EncryptedStore(raw, key)
+    return EncryptedStore(raw, key), key
 
 
 class Login(BaseModel):
@@ -87,7 +119,8 @@ def create_app(cfg: ServerConfig) -> FastAPI:
     meta = MetadataStore(cfg.metadata_dsn)
     meta.migrate()
     accounts = Accounts(meta)
-    state = ServerState(cfg, meta, accounts, open_server_store(cfg, accounts))
+    store, master = open_server_store(cfg, accounts)
+    state = ServerState(cfg, meta, accounts, store, Sealer(master))
     app = FastAPI(title="pgv server", version="1", docs_url=f"{API}/docs", openapi_url=f"{API}/openapi.json",
                   redoc_url=None)
     app.state.pgv = state

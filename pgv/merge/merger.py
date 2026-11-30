@@ -65,14 +65,14 @@ class MergeResult:
 
 def merge_into(ws: Workspace, branch: str, source: str, *, author: str, message: str | None = None,
                prefer: str | None = None, no_ff: bool = False, dry_run: bool = False,
-               limit: int = DEFAULT_DIFF_ROW_LIMIT) -> MergeResult:
+               limit: int = DEFAULT_DIFF_ROW_LIMIT, resolutions: dict | None = None) -> MergeResult:
     with ws.repo.operation("merge", f"branch={branch}", gc_shared=True) as op:
-        result = _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, op.id)
+        result = _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, op.id, resolutions)
         op.detail = f"branch={branch} kind={result.kind} commit={result.commit}"
     return result
 
 
-def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, op_id) -> MergeResult:
+def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, op_id, resolutions=None) -> MergeResult:
     repo = ws.repo
     w, dsn = ws.bound_dsn(branch)
     head = repo.head(branch)
@@ -93,7 +93,7 @@ def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, o
                           expected=head)
         return _update_worktree(ws, branch, MergeResult("fast-forward", theirs, head))
     result = merge_heads(repo, ws, branch, head, theirs, source_label=source, author=author, message=message,
-                         prefer=prefer, dry_run=dry_run, limit=limit, op_id=op_id)
+                         prefer=prefer, dry_run=dry_run, limit=limit, op_id=op_id, resolutions=resolutions)
     if result.kind != "merge":
         return result
     return _update_worktree(ws, branch, result)
@@ -118,8 +118,7 @@ def merge_heads(repo, scratch_ws: Workspace, branch: str, head: str, theirs: str
         if dry_run:
             return MergeResult("dry run", None, base, conflicts=schema_conflicts)
         raise MergeConflictsError(schema_conflicts)
-    plan = plan_merge(b, o, t, merged_schema, prefer=prefer, limit=limit, **({"resolutions": resolutions}
-                                                                             if resolutions else {}))
+    plan = plan_merge(b, o, t, merged_schema, prefer=prefer, limit=limit, resolutions=resolutions)
     if plan.conflicts and not dry_run:
         raise MergeConflictsError(plan.conflicts)
 
