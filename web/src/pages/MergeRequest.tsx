@@ -1,8 +1,9 @@
-import { Alert, Anchor, Badge, Button, Group, List, Loader, Paper, Stack, Table, Text, Textarea, Title } from "@mantine/core";
+import { Alert, Anchor, Badge, Button, Group, List, Loader, Paper, Stack, Text, Textarea, Title } from "@mantine/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, short } from "../api";
+import { Resolver } from "../components/Resolver";
 
 type ConflictShape = { kind: string; table: string | null; record: string | null; columns: string[]; detail?: string };
 export type MRDetail = {
@@ -21,10 +22,6 @@ export function MergeRequest() {
   const mr = useQuery({
     queryKey: key, queryFn: () => api<MRDetail>(`/repos/${repo}/merge-requests/${id}`),
     refetchInterval: (q) => (q.state.data?.preview_status === "running" || q.state.data?.merge_status === "running" ? 1000 : false),
-  });
-  const conflicts = useQuery({
-    queryKey: ["mr-conflicts", repo, id], enabled: mr.data?.preview_status === "conflicts",
-    queryFn: () => api<{ view_data: boolean; conflicts: ConflictShape[] }>(`/repos/${repo}/merge-requests/${id}/conflicts`),
   });
   const act = useMutation({
     mutationFn: (path: string) => api(`/repos/${repo}/merge-requests/${id}/${path}`, { method: "POST" }),
@@ -80,25 +77,8 @@ export function MergeRequest() {
           {m.approvals.length > 0 && ` · ${m.approvals.map((a) => a.username + (a.current ? "" : " (older head)")).join(", ")}`}
         </Text>
       </Paper>
-      {m.preview_status === "conflicts" && (
-        <Stack gap="xs">
-          <Title order={4}>Conflicts</Title>
-          {conflicts.data && !conflicts.data.view_data && (
-            <Text size="sm" c="dimmed">Details hidden: they can contain row values (needs the view-data permission).</Text>
-          )}
-          <Table withTableBorder fz="sm">
-            <Table.Thead><Table.Tr><Table.Th>kind</Table.Th><Table.Th>table</Table.Th><Table.Th>columns</Table.Th><Table.Th>detail</Table.Th></Table.Tr></Table.Thead>
-            <Table.Tbody>
-              {(conflicts.data?.conflicts ?? m.preview_conflicts ?? []).map((c, i) => (
-                <Table.Tr key={i}>
-                  <Table.Td><Badge color="red" variant="light">{c.kind}</Badge></Table.Td>
-                  <Table.Td>{c.table}</Table.Td><Table.Td>{c.columns.join(", ")}</Table.Td>
-                  <Table.Td>{c.detail ?? <Text span c="dimmed">record {c.record?.slice(0, 8)}</Text>}</Table.Td>
-                </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
-        </Stack>
+      {m.state === "open" && (m.preview_status === "conflicts" || m.preview_status === null) && m.source_head && (
+        <Resolver repo={repo} id={id} onChanged={() => qc.invalidateQueries({ queryKey: key })} />
       )}
       <Title order={4}>Comments</Title>
       {m.comments.map((c, i) => (

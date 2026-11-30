@@ -56,6 +56,10 @@ def build(plan: MergePlan, conn: psycopg.Connection) -> list[MergeConflict]:
                     conflicts.append(MergeConflict(
                         "constraint", q, None, f"domain rule {exc.diag.constraint_name or '?'} fails on the merged "
                         f"data ({exc.sqlstate}: {exc.diag.message_primary})"))
+                except psycopg.errors.DataError as exc:      # e.g. an edited value that is not of the column's type
+                    conflicts.append(MergeConflict(
+                        "invalid value", q, None, f"PostgreSQL refused a merged value ({exc.sqlstate}: "
+                        f"{exc.diag.message_primary}; column {exc.diag.column_name or '?'})"))
             if conflicts:
                 raise _Abort()
             conflicts = check_constraints(plan, conn)

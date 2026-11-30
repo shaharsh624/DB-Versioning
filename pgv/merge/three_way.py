@@ -130,7 +130,9 @@ class MergePlan:
     sequences: dict[str, SequenceState] = field(default_factory=dict)
     conflicts: list[MergeConflict] = field(default_factory=list)
     remaps: list[Remap] = field(default_factory=list)
-    new_records: dict[str, dict[int | bytes, UUID]] = field(default_factory=dict)   # table -> key -> uuid, keys not in ours
+    new_records: dict[str, dict[int | bytes, UUID]] = field(default_factory=dict)
+    used_resolutions: set = field(default_factory=set)               # (table, record) resolutions applied
+    dangling_targets: dict = field(default_factory=dict)            # (table, record) -> {(table, uuid)} pointed at   # table -> key -> uuid, keys not in ours
     changed_rows: int = 0
 
     def batches(self, table: str) -> Iterator[tuple[tuple[str, ...], Iterator[tuple[UUID, int, bytes]]]]:
@@ -346,8 +348,86 @@ def _high(s: SequenceState | None) -> int:
     return s.last_value if s.is_called else s.last_value - 1
 
 
+class ResolutionError(MergeRefusedError):
+    """A resolution that does not fit (wrong choice for its conflict, unknown conflict, an edit of a key or a
+    foreign key).  Messages name tables, records and columns, never values."""
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """One person's decision for one conflict (decision 66).
+    choice  ours | theirs            take that side's version (for a delete/modify: delete or keep);
+            edit                     modify/modify only: `values` gives the conflicting columns' final values,
+                                     as PostgreSQL text (None = NULL); PostgreSQL checks them in the scratch
+                                     database before anything is published;
+            drop | restore           dangling reference: delete the referring row, or bring back the record
+                                     it points at (undo the other side's delete)."""
+    choice: str
+    values: dict[str, str | None] | None = None
+
+
+RESOLVABLE = {"modify/modify": ("ours", "theirs", "edit"), "delete/modify": ("ours", "theirs"),
+              "add/add": ("ours", "theirs"), "key collision": ("ours", "theirs"),
+              "dangling reference": ("drop", "restore")}
+
+
+def resolutions_from_json(data: object) -> dict:
+    """{"resolutions": [{"table": "public.staff", "record": "<uuid>", "choice": "edit", "values": {"city": "Pune"}}]}
+    -> the mapping plan_merge takes.  (The same shape the server stores, decision 66.)"""
+    items = data.get("resolutions") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ResolutionError('a resolutions file is {"resolutions": [{"table", "record", "choice", "values"?}, ...]}')
+    out = {}
+    for i, it in enumerate(items):
+        if not isinstance(it, dict) or not {"table", "record", "choice"} <= set(it) or set(it) - {"table", "record",
+                                                                                                   "choice", "values"}:
+            raise ResolutionError(f"resolution {i + 1}: needs table, record and choice (and values for an edit)")
+        values = it.get("values")
+        if values is not None and (not isinstance(values, dict) or not all(
+                isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in values.items())):
+            raise ResolutionError(f"resolution {i + 1}: values are column -> text (or null)")
+        out[(str(it["table"]), str(it["record"]))] = Resolution(str(it["choice"]), values)
+    return out
+
+
+def copy_text(value: str | None) -> bytes | None:
+    """PostgreSQL text -> the field exactly as COPY writes it (backslash first, then control characters)."""
+    if value is None:
+        return None
+    for raw, esc in (("\\", "\\\\"), ("\b", "\\b"), ("\f", "\\f"), ("\n", "\\n"), ("\r", "\\r"),
+                     ("\t", "\\t"), ("\v", "\\v")):
+        value = value.replace(raw, esc)
+    return value.encode("utf-8")
+
+
 def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: str | None = None,
-               limit: int = DEFAULT_DIFF_ROW_LIMIT) -> MergePlan:
+               limit: int = DEFAULT_DIFF_ROW_LIMIT, resolutions: dict | None = None) -> MergePlan:
+    """`resolutions`: (qualified table, record uuid text) -> Resolution.  Every resolution must match a
+    conflict; "restore" re-plans with the referenced records brought back."""
+    resolutions = dict(resolutions or {})
+    for key, res in resolutions.items():
+        if res.choice not in ("ours", "theirs", "edit", "drop", "restore"):
+            raise ResolutionError(f"{key[0]} record {key[1]}: unknown choice {res.choice!r}")
+    undelete: frozenset = frozenset()
+    used: set = set()                       # a "restore" stops being a conflict once applied: still used
+    while True:
+        plan = _plan(base, ours, theirs, schema, prefer, limit, resolutions, undelete)
+        used |= plan.used_resolutions
+        wanted = frozenset(t for k, targets in plan.dangling_targets.items()
+                           if resolutions.get(k) and resolutions[k].choice == "restore" for t in targets)
+        if wanted <= undelete:
+            break
+        undelete |= wanted
+    unused = set(resolutions) - used
+    if unused:
+        t, r = sorted(unused)[0]
+        raise ResolutionError(f"{len(unused)} resolution(s) match no conflict of this merge (first: {t} record {r}); "
+                              f"the branches may have moved: look at the conflicts again")
+    return plan
+
+
+def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, resolutions: dict,
+          undelete: frozenset) -> MergePlan:
     if prefer not in (None, "ours", "theirs"):
         raise ValueError("prefer must be None, 'ours' or 'theirs'")
     fks = foreign_keys(schema)
@@ -408,12 +488,18 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
             if o_row is not None:
                 in_ours[q].add(u)
             row, kind, cols = _merge_row(b, o, th)
-            if kind and prefer:
+            res = resolutions.get((q, str(u))) if kind else None
+            if kind and res:
+                row, kind = _apply(q, u, kind, res, b, o, th, cols, t), None
+                plan.used_resolutions.add((q, str(u)))
+            elif kind and prefer:
                 row, kind = (o if prefer == "ours" else th), None
             if kind:
                 plan.conflicts.append(MergeConflict(kind, q, u, _detail(kind), o_row[0] if o_row else None,
                                                     t_row[0] if t_row else None, cols))
                 continue
+            if row is None and b_row is not None and (q, u) in undelete:
+                row = o if o is not None else th if th is not None else b      # "restore": undo the delete
             if row is None:
                 if b_row is not None:
                     deleted[q].add(u)
@@ -553,12 +639,14 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
             fields[t.pk[0]] = str(final_key[q][u]).encode()
         fk_named = {fk.name: fk for fk in fks[q]}
         dangling = []
+        targets: set = set()
         for name, v in row.items():
             fk = fk_named.get(name)
             if fk is not None and isinstance(v, Ref):
                 k = resolve(v)
                 if k is None:
                     dangling.append(name)
+                    targets.add((v.table, v.uuid))
                     continue
                 parts = [str(k).encode()] if isinstance(k, int) else k.split(b"\t")
                 for col, part in zip(fk.columns, parts):
@@ -567,6 +655,17 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
                 fields[name] = v                                        # type: ignore[assignment]
         busy.discard((q, u))
         if dangling:
+            res = resolutions.get((q, str(u)))
+            if res is not None:
+                if res.choice not in RESOLVABLE["dangling reference"]:
+                    raise ResolutionError(f"{q} record {u}: a dangling reference can be resolved with drop or "
+                                          f"restore, not {res.choice!r}")
+                plan.used_resolutions.add((q, str(u)))
+                plan.dangling_targets[(q, str(u))] = targets
+            if res is not None and res.choice == "drop":          # delete the referring row
+                deleted[q].add(u)
+                realized[(q, u)] = None
+                return None
             plan.conflicts.append(MergeConflict("dangling reference", q, u, "points at a record that the merge "
                                                 "deletes", final_key.get(q, {}).get(u), None, tuple(dangling)))
             realized[(q, u)] = None
@@ -611,9 +710,16 @@ def plan_merge(base: Side, ours: Side, theirs: Side, schema: Schema, *, prefer: 
                         c: v for c, v in fields.items() if v is not ABSENT}:
                     continue            # both branches created the very same row: keep ours' record
                 if clash is not None:
-                    if prefer == "ours":
+                    res = resolutions.get((q, str(u)))
+                    if res is not None:
+                        if res.choice not in RESOLVABLE["key collision"] or (res.choice == "theirs" and clash != other):
+                            raise ResolutionError(f"{q} record {u}: this key collision can be resolved with "
+                                                  f"{'ours or theirs' if clash == other else 'ours'}, not {res.choice!r}")
+                        plan.used_resolutions.add((q, str(u)))
+                    choice = res.choice if res is not None else prefer
+                    if choice == "ours":
                         continue
-                    if prefer == "theirs" and clash == other:
+                    if choice == "theirs" and clash == other:
                         tp.skip.add(other)
                         deleted[q].add(other)
                         tp.rows = [x for x in tp.rows if x[0] != other]
@@ -658,6 +764,45 @@ def _detail(kind: str) -> str:
     return {"modify/modify": "both sides changed the same columns to different values",
             "delete/modify": "deleted on one side and changed on the other",
             "add/add": "the same new record was created differently on both sides"}[kind]
+
+
+def _apply(q: str, u, kind: str, res: Resolution, b: Logical | None, o: Logical | None, t: Logical | None,
+           cols: tuple[str, ...], table) -> Logical | None:
+    """The merged row a resolution asks for."""
+    allowed = RESOLVABLE.get(kind, ())
+    if res.choice not in allowed:
+        raise ResolutionError(f"{q} record {u}: a {kind} conflict can be resolved with {', '.join(allowed) or 'nothing'}"
+                              f", not {res.choice!r}")
+    if kind != "modify/modify":                       # a whole-record decision: that side's version (or deletion)
+        return o if res.choice == "ours" else t
+    if res.choice in ("ours", "theirs"):              # only the CONFLICTING columns come from the chosen side
+        side = o if res.choice == "ours" else t
+        values = None
+    else:
+        side = None
+        values = res.values or {}
+    if values is None:
+        merged: Logical = {}
+        for col in (o or {}).keys() | (t or {}).keys() | (b or {}).keys():
+            bv, ov, tv = (b or {}).get(col, ABSENT), (o or {}).get(col, ABSENT), (t or {}).get(col, ABSENT)
+            merged[col] = (side or {}).get(col, ABSENT) if col in cols else (ov if ov == tv or tv == bv else tv)
+        return merged
+    if set(values) != set(cols):
+        raise ResolutionError(f"{q} record {u}: an edit gives the final value of exactly the conflicting columns "
+                              f"({', '.join(cols)})")
+    for c in cols:
+        if isinstance((o or {}).get(c), Ref) or isinstance((t or {}).get(c), Ref):
+            raise ResolutionError(f"{q} record {u}: column {c} is a foreign key: choose ours or theirs")
+        if c in table.pk:
+            raise ResolutionError(f"{q} record {u}: column {c} is part of the key: choose ours or theirs")
+    merged = {}
+    for col in (o or {}).keys() | (t or {}).keys() | (b or {}).keys():
+        if col in values:
+            merged[col] = copy_text(values[col])
+            continue
+        bv, ov, tv = (b or {}).get(col, ABSENT), (o or {}).get(col, ABSENT), (t or {}).get(col, ABSENT)
+        merged[col] = ov if ov == tv or tv == bv else tv
+    return merged
 
 
 def _merge_row(b: Logical | None, o: Logical | None, t: Logical | None):

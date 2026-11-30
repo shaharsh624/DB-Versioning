@@ -218,3 +218,22 @@ record their state; the UI polls. Two requests racing for one branch: the second
 date. UI: merge-request list and form on the repository page, a request page with preview, blockers,
 conflicts (details only with `view_data`), approvals, comments and the actions. Tests: 5 API scenarios on real
 PostgreSQL, a browser scenario (open and merge through the UI), 6 planted bugs.
+
+**5e (decision 66).** Engine (`pgv/merge/three_way.py`): `Resolution(choice, values)` per conflict, keyed by
+(table, record). modify/modify: ours / theirs (only the CONFLICTING columns come from that side; every other
+column merges as usual) / edit (the conflicting columns' final values, PostgreSQL text, NULL allowed; never a
+key or foreign-key column). delete/modify, add/add, key collisions: ours / theirs. Dangling references: drop the
+referring row, or restore the record it points at (the plan is made again with that delete undone). A
+resolution that matches no conflict, or does not fit its conflict, is refused. Edited values are converted to
+COPY's exact text and checked by PostgreSQL in the scratch database: a wrong type becomes an "invalid value"
+conflict, a broken CHECK a "check failed" conflict, before anything is published. CLI: `pgv merge --resolutions
+FILE` (`{"resolutions": [{"table", "record", "choice", "values"?}]}`; conflict messages now show each record's
+identity). Server (metadata migration v10): resolutions per merge request; typed values sealed with the server's
+key (AES-256-GCM) before they reach the metadata database, shown only with `view_data`, typed only with
+`view_data`; any change to a resolution makes the preview out of date. UI: a resolver on the request page (a
+choice per conflict, value fields for edit, NULL toggles, the saved resolutions). **Bugs found by the tests and
+fixed:** choosing a side for a modify/modify conflict first replaced the whole row (losing the other side's
+non-conflicting changes); a "restore" was refused as unused after it had worked. Tests: 8 engine scenarios
+(checked by SQL), 3 server scenarios (including: the server's resolved merge equals the local engine's), a
+browser scenario (resolve in the browser, preview, merge); 9 planted bugs (one first missed: the stale-preview
+check was hidden by conflicts; the test now changes a resolution after a CLEAN preview).

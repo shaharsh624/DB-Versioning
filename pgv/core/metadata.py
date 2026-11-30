@@ -278,7 +278,22 @@ CREATE TABLE pgv_meta.mr_comments (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9)    # MIGRATIONS[i] brings the database to version i + 1
+_V10 = r"""
+-- Phase 5e: per-conflict resolutions on merge requests (decision 66). Edited values are row data:
+-- they are stored SEALED with the server's key (`sealed_values`), never readable in this database.
+CREATE TABLE pgv_meta.mr_resolutions (
+    mr_id         bigint NOT NULL REFERENCES pgv_meta.merge_requests (id),
+    table_name    text NOT NULL,
+    record        text NOT NULL,
+    choice        text NOT NULL CHECK (choice IN ('ours', 'theirs', 'edit', 'drop', 'restore')),
+    sealed_values text,
+    user_id       bigint NOT NULL REFERENCES pgv_meta.users (id),
+    at            timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (mr_id, table_name, record)
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)
