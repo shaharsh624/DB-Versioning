@@ -598,9 +598,10 @@ def _transfer(t) -> str:
 
 @remote_app.command("add")
 def remote_add(name: str = typer.Argument(..., help="Remote name, e.g. origin."),
-               store_uri: str = typer.Argument(..., help="Object store: a folder, or s3://bucket/prefix."),
-               remote_meta: str = typer.Option(..., "--remote-meta", help="The remote's metadata database "
-                                                                          "(no password: use PGPASSWORD/pgpass)."),
+               store_uri: str = typer.Argument(..., help="A pgv server (https://host/api/v1/repos/NAME), a folder, "
+                                                         "or s3://bucket/prefix."),
+               remote_meta: Optional[str] = typer.Option(None, "--remote-meta", help="Folder/S3 remotes: their metadata "
+                                                         "database (no password: use PGPASSWORD/pgpass)."),
                remote_repo: Optional[str] = typer.Option(None, "--remote-repo", help="Repository name there "
                                                                                      "(default: this one's)."),
                encrypted: bool = typer.Option(False, "--encrypted", help="Encrypt objects on this remote "
@@ -610,7 +611,7 @@ def remote_add(name: str = typer.Argument(..., help="Remote name, e.g. origin.")
     def run() -> None:
         ctx = Ctx(meta)
         rm.add_remote(ctx.repo, name, store_uri, remote_meta, remote_repo, encrypted=encrypted)
-        typer.echo(f"added remote {name!r}: {store_uri} + {mask_dsn(remote_meta)}"
+        typer.echo(f"added remote {name!r}: {store_uri}" + (f" + {mask_dsn(remote_meta)}" if remote_meta else "")
                    + ("; objects are encrypted there. Keep the key safe: without it the remote's data is lost"
                       if encrypted else ""))
     _guard(run)
@@ -678,9 +679,9 @@ def fetch(name: str = typer.Argument("origin", help="Remote name."), meta: Optio
 
 
 @app.command()
-def clone(store_uri: str = typer.Argument(..., help="The remote's object store (folder or s3://...)."),
-          remote_meta: str = typer.Option(..., "--remote-meta", help="The remote's metadata database."),
-          remote_repo: str = typer.Option(..., "--remote-repo", help="Repository name there."),
+def clone(store_uri: str = typer.Argument(..., help="A pgv server URL, or the remote's object store (folder, s3://)."),
+          remote_meta: Optional[str] = typer.Option(None, "--remote-meta", help="Folder/S3: its metadata database."),
+          remote_repo: Optional[str] = typer.Option(None, "--remote-repo", help="Folder/S3: repository name there."),
           name: Optional[str] = typer.Option(None, "--name", help="Local repository name (default: the same)."),
           partial: bool = typer.Option(False, "--partial", help="Download chunks only when first needed."),
           encrypted: bool = typer.Option(False, "--encrypted", help="The remote is encrypted (key from "
@@ -694,17 +695,24 @@ def clone(store_uri: str = typer.Argument(..., help="The remote's object store (
             raise cfgmod.ConfigError(f"{root / cfgmod.CONFIG_DIR} already holds a pgv configuration")
         srv = cfgmod.pick_dsn(server, SERVER_ENVS, None, "server")
         met = cfgmod.pick_dsn(meta, cfgmod.ENV_META, None, "metadata database")
-        local_name = name or remote_repo
+        from pgv.storage.http import is_http, split
+        if is_http(store_uri):
+            remote_repo_ = split(store_uri)[1]
+        elif not (remote_meta and remote_repo):
+            raise cfgmod.ConfigError("a folder or S3 remote needs --remote-meta and --remote-repo")
+        else:
+            remote_repo_ = remote_repo
+        local_name = name or remote_repo_
         cfg = cfgmod.Config(root, local_name, "?", store, None if cfgmod.has_password(srv) else srv,
                             None if cfgmod.has_password(met) else met, "main", "origin" if partial else None)
         local = LocalObjectStore(cfg.store_path)
-        st = LazyObjectStore(local, rm.open_store(store_uri)) if partial else local
-        repo, t = rm.clone(MetadataStore(met), st, local_name, str(cfg.store_path), store_uri, remote_meta,
-                           remote_repo, partial=partial, encrypted=encrypted)
+        st = LazyObjectStore(local, None) if partial else local          # clone() connects it to the remote
+        repo, t = rm.clone(MetadataStore(met), st, local_name, str(cfg.store_path), store_uri, remote_meta or "",
+                           remote_repo_, partial=partial, encrypted=encrypted)
         w, _ = Workspace(repo, srv).checkout("main")
         cfg.schema = repo.info.schema_name
         cfgmod.save(cfg)
-        typer.echo(f"cloned {remote_repo!r} as {local_name!r}: {_transfer(t)}")
+        typer.echo(f"cloned {remote_repo_!r} as {local_name!r}: {_transfer(t)}")
         typer.echo(f"branch main works in database {w.database!r}" + ("; chunks download on first use" if partial
                                                                        else ""))
     _guard(run)

@@ -104,7 +104,8 @@ def create_app(cfg: ServerConfig) -> FastAPI:
 
     @app.exception_handler(PgvError)
     async def pgv_error(request: Request, exc: PgvError):
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        from pgv.errors import BranchMovedError
+        return JSONResponse({"error": str(exc)}, status_code=409 if isinstance(exc, BranchMovedError) else 400)
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
@@ -259,6 +260,8 @@ def create_app(cfg: ServerConfig) -> FastAPI:
     def audit_log(limit: int = 200, who: User = Depends(admin_required)):
         return accounts.audit_entries(min(max(limit, 1), 1000))
 
+    from pgv.server import transfer
+    app.include_router(transfer.router(app))
     return app
 
 
