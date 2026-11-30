@@ -156,7 +156,14 @@ ALTER TABLE pgv_meta.refs DROP CONSTRAINT refs_kind_check;
 ALTER TABLE pgv_meta.refs ADD CONSTRAINT refs_kind_check CHECK (kind IN ('branch', 'tag', 'remote'));
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4)    # MIGRATIONS[i] brings the database to version i + 1
+_V5 = r"""
+-- Phase 4f: encrypted remotes (decision 54). The remote repository keeps only a KEY CHECK VALUE
+-- (never the key); a local remote entry remembers that it must be encrypted.
+ALTER TABLE pgv_meta.repositories ADD COLUMN encryption_check text;
+ALTER TABLE pgv_meta.remotes ADD COLUMN encrypted boolean NOT NULL DEFAULT false;
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)
@@ -166,6 +173,7 @@ class RepositoryInfo:
     store_uri: str
     schema_name: str
     tracking: bool = False
+    encryption_check: str | None = None       # set on a repository whose objects are encrypted (remotes)
 
 
 @dataclass(frozen=True)
@@ -294,7 +302,8 @@ class MetadataStore:
 
     def get_repository(self, name: str) -> RepositoryInfo:
         with self._connect() as c:
-            row = c.execute("SELECT id, name, store_uri, schema_name, tracking FROM pgv_meta.repositories "
+            row = c.execute("SELECT id, name, store_uri, schema_name, tracking, encryption_check "
+                            "FROM pgv_meta.repositories "
                             "WHERE name = %s", (name,)).fetchone()
         if row is None:
             raise RepositoryError(f"no repository named {name!r}")
@@ -355,25 +364,34 @@ class MetadataStore:
                                            f"prepared; nothing was published")
 
     # -- remotes (decision 51) ------------------------------------------------------------
-    def add_remote(self, repo: UUID, name: str, store_uri: str, metadata_dsn: str, remote_repo: str) -> None:
+    def set_encryption_check(self, repo: UUID, value: str) -> None:
+        """Mark a (new, empty) repository as encrypted with the key whose check value is `value`."""
+        with self._connect() as c:
+            if c.execute("UPDATE pgv_meta.repositories SET encryption_check = %s WHERE id = %s "
+                         "AND encryption_check IS NULL", (value, repo)).rowcount != 1:
+                raise RepositoryError("the repository is already marked as encrypted")
+
+    def add_remote(self, repo: UUID, name: str, store_uri: str, metadata_dsn: str, remote_repo: str,
+                   encrypted: bool = False) -> None:
         if conninfo_to_dict(metadata_dsn).get("password"):
             raise RepositoryError("refusing to store a connection string with a password; give the password "
                                   "through PGPASSWORD or PostgreSQL's password file instead")
         with self._connect() as c:
             try:
-                c.execute("INSERT INTO pgv_meta.remotes (repository_id, name, store_uri, metadata_dsn, remote_repo) "
-                          "VALUES (%s, %s, %s, %s, %s)", (repo, name, store_uri, metadata_dsn, remote_repo))
+                c.execute("INSERT INTO pgv_meta.remotes (repository_id, name, store_uri, metadata_dsn, remote_repo, "
+                          "encrypted) VALUES (%s, %s, %s, %s, %s, %s)",
+                          (repo, name, store_uri, metadata_dsn, remote_repo, encrypted))
             except psycopg.errors.UniqueViolation:
                 raise RepositoryError(f"a remote named {name!r} already exists") from None
             except psycopg.errors.CheckViolation:
                 raise RepositoryError(f"{name!r} is not a valid remote name (letters, digits, _ . -)") from None
 
-    def remotes(self, repo: UUID) -> dict[str, tuple[str, str, str]]:
-        """name -> (store uri, metadata dsn, repository name there)."""
+    def remotes(self, repo: UUID) -> dict[str, tuple[str, str, str, bool]]:
+        """name -> (store uri, metadata dsn, repository name there, encrypted)."""
         with self._connect() as c:
-            return {r[0]: (r[1], r[2], r[3]) for r in c.execute(
-                "SELECT name, store_uri, metadata_dsn, remote_repo FROM pgv_meta.remotes WHERE repository_id = %s "
-                "ORDER BY name", (repo,))}
+            return {r[0]: (r[1], r[2], r[3], r[4]) for r in c.execute(
+                "SELECT name, store_uri, metadata_dsn, remote_repo, encrypted FROM pgv_meta.remotes "
+                "WHERE repository_id = %s ORDER BY name", (repo,))}
 
     def remove_remote(self, repo: UUID, name: str) -> None:
         with self._connect() as c, c.transaction():

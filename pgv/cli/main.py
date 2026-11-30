@@ -106,8 +106,7 @@ class Ctx:
         meta = MetadataStore(cfgmod.pick_dsn(meta_flag, cfgmod.ENV_META, self.cfg.metadata_dsn, "metadata database"))
         self.repo = Repository.open(meta, LocalObjectStore(self.cfg.store_path), self.cfg.name)
         if self.cfg.lazy_remote:                 # a partial clone: missing objects come from the remote
-            store_uri = self.repo.meta.remotes(self.repo.id)[self.cfg.lazy_remote][0]
-            self.repo.store = LazyObjectStore(self.repo.store, rm.open_store(store_uri))
+            self.repo.store = LazyObjectStore(self.repo.store, rm.remote_store(self.repo, self.cfg.lazy_remote))
         self._server_flag = server_flag
 
     @property
@@ -535,12 +534,16 @@ def remote_add(name: str = typer.Argument(..., help="Remote name, e.g. origin.")
                                                                           "(no password: use PGPASSWORD/pgpass)."),
                remote_repo: Optional[str] = typer.Option(None, "--remote-repo", help="Repository name there "
                                                                                      "(default: this one's)."),
+               encrypted: bool = typer.Option(False, "--encrypted", help="Encrypt objects on this remote "
+                                              "(key from PGV_ENCRYPTION_KEY_FILE or PGV_ENCRYPTION_KEY)."),
                meta: Optional[str] = MetaOpt) -> None:
     """Record a remote."""
     def run() -> None:
         ctx = Ctx(meta)
-        rm.add_remote(ctx.repo, name, store_uri, remote_meta, remote_repo)
-        typer.echo(f"added remote {name!r}: {store_uri} + {mask_dsn(remote_meta)}")
+        rm.add_remote(ctx.repo, name, store_uri, remote_meta, remote_repo, encrypted=encrypted)
+        typer.echo(f"added remote {name!r}: {store_uri} + {mask_dsn(remote_meta)}"
+                   + ("; objects are encrypted there. Keep the key safe: without it the remote's data is lost"
+                      if encrypted else ""))
     _guard(run)
 
 
@@ -550,11 +553,23 @@ def remote_list(meta: Optional[str] = MetaOpt) -> None:
     def run() -> None:
         ctx = Ctx(meta)
         refs = ctx.repo.meta.remote_refs(ctx.repo.id)
-        for name, (uri, dsn, there) in ctx.repo.meta.remotes(ctx.repo.id).items():
-            typer.echo(f"{name:10} {uri}  {mask_dsn(dsn)}  repository {there!r}")
+        for name, (uri, dsn, there, enc) in ctx.repo.meta.remotes(ctx.repo.id).items():
+            typer.echo(f"{name:10} {uri}  {mask_dsn(dsn)}  repository {there!r}" + ("  (encrypted)" if enc else ""))
             for ref, commit in refs.items():
                 if ref.startswith(name + "/"):
                     typer.echo(f"  {ref:30} {_short(commit)}")
+    _guard(run)
+
+
+@remote_app.command("keygen")
+def remote_keygen(out: Path = typer.Argument(..., help="File to create (keep it OUTSIDE the repository).")) -> None:
+    """Make a new random encryption key file for encrypted remotes."""
+    def run() -> None:
+        from pgv.storage.encrypted import new_master_key
+        with open(out, "x", encoding="ascii") as f:      # never overwrites an existing key
+            f.write(new_master_key() + "\n")
+        typer.echo(f"wrote a new key to {out}. Back it up somewhere safe: losing it loses the encrypted remote's "
+                   f"data. Use it with PGV_ENCRYPTION_KEY_FILE={out}")
     _guard(run)
 
 
@@ -599,6 +614,8 @@ def clone(store_uri: str = typer.Argument(..., help="The remote's object store (
           remote_repo: str = typer.Option(..., "--remote-repo", help="Repository name there."),
           name: Optional[str] = typer.Option(None, "--name", help="Local repository name (default: the same)."),
           partial: bool = typer.Option(False, "--partial", help="Download chunks only when first needed."),
+          encrypted: bool = typer.Option(False, "--encrypted", help="The remote is encrypted (key from "
+                                                                     "PGV_ENCRYPTION_KEY_FILE / PGV_ENCRYPTION_KEY)."),
           server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt,
           store: str = typer.Option("store", "--store", help="Object-store folder (relative to .pgv/).")) -> None:
     """Copy a remote repository here and check out main into a new working database."""
@@ -614,7 +631,7 @@ def clone(store_uri: str = typer.Argument(..., help="The remote's object store (
         local = LocalObjectStore(cfg.store_path)
         st = LazyObjectStore(local, rm.open_store(store_uri)) if partial else local
         repo, t = rm.clone(MetadataStore(met), st, local_name, str(cfg.store_path), store_uri, remote_meta,
-                           remote_repo, partial=partial)
+                           remote_repo, partial=partial, encrypted=encrypted)
         w, _ = Workspace(repo, srv).checkout("main")
         cfg.schema = repo.info.schema_name
         cfgmod.save(cfg)

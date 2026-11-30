@@ -98,6 +98,18 @@ class S3ObjectStore:
             raise ObjectCorruptError(f"object {hash} is a {actual!r} object, expected {kind.value!r}")
         return obj[sep + 1:]
 
+    # -- raw named bytes (encrypted remotes, decision 54) -----------------------------------
+    def put_raw(self, name: str, data: bytes) -> None:
+        self.client.put_object(Bucket=self.bucket, Key=self._key(name), Body=data)
+
+    def get_raw(self, name: str) -> bytes:
+        try:
+            return self.client.get_object(Bucket=self.bucket, Key=self._key(name))["Body"].read()
+        except Exception as exc:
+            if self._missing(exc):
+                raise ObjectNotFoundError(f"object {name} is missing from {self.uri}") from None
+            raise
+
     # -- garbage collection --------------------------------------------------------------
     def touch(self, hash: str) -> None:
         key = self._key(hash)

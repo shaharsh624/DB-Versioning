@@ -128,3 +128,12 @@ functions open the table.) Five runs out of five pass, nothing depends on timing
 * **Bug found and fixed (from 4c objects):** views were created before the tables' keys, so a view that relies
   on a primary key (`SELECT id, name ... GROUP BY id`) could not be restored at all. Views, materialized views
   and BEGIN ATOMIC functions are now created after the keys and constraints, before the data-dependent steps.
+
+**F3 (decision 54).** `pgv remote add NAME URI --encrypted` (and `pgv clone --encrypted`); `pgv remote keygen FILE`
+makes a key file. `pgv/storage/encrypted.py` wraps the remote's raw store (folder or S3: both gained "write/read
+these bytes under this name"): remote name = HMAC of the object's hash, bytes = AES-256-GCM with the remote
+name as associated data, nonce derived from the object's hash under its own subkey. The remote repository keeps
+a key check value (metadata migration v5). Tested against a real folder remote: round trip (full and partial
+clone), no row text and no normal object name on the remote, wrong / missing / unexpected key refused, a
+flipped bit and two swapped objects detected, a retried push writes nothing, a remote that already holds
+unencrypted commits cannot be switched to encrypted. Not tested against S3 (no S3 server, as in 4e).
