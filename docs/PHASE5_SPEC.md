@@ -1,0 +1,147 @@
+# Phase 5: team server, web interface, CI (PROPOSED, not approved)
+
+Plan section 13, Phase 5: "REST API; web UI for commit history, schema/data diffs and conflicts;
+collaboration and permissions; CI/CD integrations; remote object storage". This document turns your
+answers (2026-11-30) into a design. Decision numbers continue from 58.
+
+## 0. Your answers, in one paragraph
+
+A **small team server** that is a **hub like GitHub**: it holds repositories (metadata database + object
+store, as in 4e) and people push and fetch with it **only through its HTTPS API**. Changes reach protected
+branches through **merge requests**; by default **no approval** is needed (admins can require some per
+branch). The web interface is a **React + TypeScript** app built with **Mantine**, able to **browse, act and
+resolve conflicts row by row** (keep ours, take theirs, or edit the values). People sign in with **local
+users and API tokens**. Seeing **row values** needs a separate per-repository permission. The server
+encrypts its object store **with its own key**. CI gets **JSON output and exit codes** on the CLI and a
+**GitHub Action**. Tests: API against real PostgreSQL; UI with **Vitest** components and **Playwright**
+end-to-end.
+
+## 1. What the server is
+
+```
+  developer laptop                         team server (pgv serve)
+  ----------------                         -----------------------------------------------
+  pgv CLI + own working DBs  --HTTPS-->    REST API (FastAPI)  <--  web UI (React, static files)
+  (commit, branch, merge                   |  users, tokens, permissions, merge requests, audit
+   locally as today)                       |  pgv core (unchanged engine: diff, merge, verify)
+                                           |-> server metadata database (PostgreSQL)
+                                           |-> server object store (folder or S3), encrypted at rest
+                                           |-> scratch PostgreSQL (merge previews and server merges)
+```
+
+* The server reuses pgv's core directly (Python): no second implementation of diff or merge.
+* **The server is the only thing that touches its database and store.** That is what makes permissions,
+  branch protection and reviews real: nobody can bypass them by writing to the store.
+* Working databases stay on developers' machines. The server needs a PostgreSQL server only for
+  **scratch databases** (merge previews and server-side merges, exactly as `pgv merge` does locally).
+* Long operations (a merge preview of a big table can take minutes) run as **jobs**: recorded in the
+  metadata database, run by a worker inside the server process, polled by the UI. A crash leaves a job
+  "abandoned", never a half-published branch (the 4a operation journal, reused).
+
+## 2. Sub-phases (each with its own tests, planted bugs and review gate)
+
+### 5a Server foundation: users, tokens, permissions, audit (decisions 59, 60)
+* `pgv serve --config server.toml` (FastAPI + uvicorn); `pgv server create-admin` to bootstrap.
+* Metadata migration v7: `users` (password hashed with **Argon2id**), `tokens` (stored only as SHA-256 of a
+  random secret, shown once; name, expiry, last used), `permissions` (user x repository: `read`, `write`,
+  `admin`, plus **`view_data`**), `audit` (who did what, when, from where: never row values, never secrets).
+* Two ways to authenticate: **bearer tokens** (CLI, CI, scripts) and **browser sessions** (secure, HttpOnly,
+  SameSite cookies, a CSRF token on every change, login rate limiting).
+* Plain HTTP is refused except on 127.0.0.1: tokens and passwords must never cross a network unencrypted.
+  TLS comes from uvicorn's certificate options or a reverse proxy (documented).
+* Server object store encrypted at rest with the server's own key (`PGV_SERVER_ENCRYPTION_KEY_FILE`, the
+  4f `EncryptedStore`, decision 61). Honest: this protects the disks or the bucket, not against someone who
+  controls the server process.
+
+### 5b HTTPS remotes: push, fetch, clone through the API (decision 62)
+* New remote kind: `pgv remote add origin https://server/repos/NAME` (token from `PGV_TOKEN` or a credentials
+  file outside the repository; never stored in metadata).
+* **Fetch/clone:** the client says which commits it has; the server answers with the missing commits; objects
+  are downloaded in batches, each checked by its hash on arrival (as today). Partial clone works over HTTPS
+  (the lazy store downloads chunks on first read).
+* **Push:** upload missing objects (the server re-hashes each one), then a compare-and-swap of the branch
+  **through the API**, which checks permissions and **branch protection** (a protected branch refuses direct
+  pushes: changes arrive through merge requests). Same guarantees as 4e: objects first, branch last, an
+  interrupted push never moves a branch.
+* Folder and S3 remotes (4e, 4f) stay for solo use.
+
+### 5c Read API and browsing UI (decision 63)
+* REST endpoints (JSON, versioned under `/api/v1`, OpenAPI description generated): repositories, branches,
+  commit log, commit detail, schema diff, data diff (paged), compare two refs, verify.
+* **Row values are filtered by the server**, not by the UI: without `view_data` a diff shows which tables,
+  rows (by key) and columns changed, never the values. Key values are themselves data, so without
+  `view_data` rows are shown by record identity only. (Decision 64.)
+* React app in `web/` (TypeScript, Vite, Mantine, React Router, TanStack Query), built to static files that
+  the server serves; one deployable.
+
+### 5d Merge requests (decision 65)
+* Open a request "merge `feature` into `main`"; the server runs a **merge preview** job (the Phase 3 plan + the
+  scratch database, nothing published) and shows the diff and every conflict.
+* Comments on the request (plain text; no row values unless the reader has `view_data`).
+* **Branch protection per branch** (admins): direct pushes refused, required approvals (default **0**, your
+  choice), "the author may not approve" when approvals are required. The preview must have **no unresolved
+  conflicts** and must be fresh (re-run when either branch moved).
+* **Merge on the server:** builds the result in a scratch database and publishes the target branch with a
+  compare-and-swap, exactly like `pgv merge`; the request records the merge commit. Developers then
+  `pgv fetch` + `pgv update`.
+
+### 5e Resolving conflicts row by row (decision 66; an engine change, not only UI)
+* New in the merge engine: `resolutions`, one choice per conflict: **ours**, **theirs**, or **edit** (the
+  final values of the conflicting columns, typed as PostgreSQL text). Kinds covered: modify/modify,
+  delete/modify (keep or delete), add/add and key collisions (which record keeps the key), dangling references
+  (keep the reference by restoring the record, or drop the referring row).
+* Edited values never go straight into the data: they are converted to PostgreSQL's exact text form and the
+  scratch database **validates them** (types, NOT NULL, CHECKs, keys, foreign keys) before anything can be
+  published; a rejected value is shown on its conflict.
+* Resolutions are stored on the merge request (who chose what, when) so several people can resolve together.
+* The CLI gets the same engine feature (`pgv merge --resolutions FILE`), so the browser is not the only way.
+
+### 5f CI (decision 67)
+* `--json` output on `status`, `log`, `diff`, `merge --dry-run`, `verify`, `commit`, `push`, `fetch`, with a
+  documented schema, and **documented exit codes** (0 ok, 1 refused, 2 conflicts, 3 damaged, ...).
+* A **GitHub Action** (`integrations/github-action`): installs pgv, fetches from the server with a token from
+  the repository's secrets, runs a merge dry-run of a database branch into a target, writes a summary to the
+  job summary, and fails the check when there are conflicts. Tested by running its steps in a test, not on
+  GitHub's machines (that would need your GitHub account).
+
+## 3. Decisions to approve
+
+| # | Decision | |
+|---|----------|---|
+| 59 | Team server = hub: FastAPI app reusing pgv core; server metadata DB + object store + scratch PostgreSQL; jobs for long operations | your answers |
+| 60 | Local users (Argon2id), API tokens (hashed, shown once), browser sessions with CSRF protection; roles read/write/admin per repository; audit log without row values; HTTP refused off localhost | your answers |
+| 61 | Server object store encrypted at rest with the server's own key (4f EncryptedStore); client end-to-end encryption stays for folder/S3 remotes | your answers |
+| 62 | HTTPS remote transport; the server is the only writer of its store and metadata; branch protection enforced on push | your answers |
+| 63 | Versioned JSON REST API with OpenAPI; React + TypeScript + Vite + Mantine UI served by the same server | your answers |
+| 64 | Row values only with the `view_data` permission, enforced by the server; without it rows appear by identity, not key | **new detail: please confirm** |
+| 65 | Merge requests with server-side previews and merges; branch protection; default 0 approvals; comments | your answers |
+| 66 | Per-conflict resolutions (ours / theirs / edit) as an engine feature, validated in the scratch database, stored on the merge request, also usable from the CLI | your answers |
+| 67 | `--json` + documented exit codes; GitHub Action tested locally | your answers |
+| 68 | Order 5a, 5b, 5c, 5d, 5e, 5f; each with tests (API against real PostgreSQL; Vitest; Playwright, asking before its browser download) and a review gate | proposal |
+
+## 4. Acceptance tests (outline)
+* **5a:** wrong password, expired or revoked token, missing permission: all refused, and audited; tokens and
+  passwords never appear in logs or the audit table; plain HTTP refused off localhost.
+* **5b:** clone and push through the server reproduce every commit exactly (the 4e tests, over HTTPS); a push to
+  a protected branch is refused; an interrupted push never moves a branch; a damaged object is refused on
+  upload; a reader cannot push.
+* **5c:** a user without `view_data` never receives a row value from any endpoint (checked by searching every
+  response for a planted value); pages render the history and diffs of a real repository (Playwright).
+* **5d:** a merge request with conflicts cannot be merged; one without merges exactly as `pgv merge` would
+  (same commit content); a stale preview is re-run; two people merging at once: one wins, the other is told.
+* **5e:** each conflict kind resolved each way gives the expected row (checked by SQL, independent of pgv); an
+  edited value that breaks a CHECK or a foreign key is refused with a readable message; the same resolutions
+  through the CLI give the same commit.
+* **5f:** every `--json` output parses and matches its schema; exit codes as documented; the Action's script
+  produces the summary and the failing status on a conflicting branch.
+
+## 5. Honest size and limits
+* This is the largest phase so far: a web server, a second language (TypeScript), a browser app and an
+  engine feature (5e). Expect it to take several times longer than any earlier phase.
+* Downloads you approved: Python `fastapi`, `uvicorn`, `argon2-cffi`, `httpx` (about 10 MB, extra
+  `pgv[server]`) and the UI's npm packages (150 to 250 MB in `web/node_modules`, not committed). Playwright's
+  browsers (several hundred MB) will be asked for separately.
+* Not in Phase 5: organisations and sign-up, single sign-on (OIDC), billing, hosted working databases,
+  notifications by e-mail, retention (decision 57) and masking (decision 58).
+* The server makes pgv a network service: it needs to be run, backed up (metadata database + object store +
+  its encryption key) and updated. A lost server encryption key loses the server's data, as in 4f.
