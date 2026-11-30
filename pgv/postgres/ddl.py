@@ -51,6 +51,8 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
     for name, labels in schema.enums.items():
         out.append(sql.SQL("CREATE TYPE {} AS ENUM ({})").format(
             sql.Identifier(ns, name), sql.SQL(", ").join(sql.Literal(lbl) for lbl in labels)))
+    # composite and range types (decision 56): after the enums, before everything that may use them
+    out += [sql.SQL(s) for o in ordered(schema.objects, "types") for s in o.create]
     if any(o.kind == "function" for o in schema.objects.values()):
         # like pg_dump: a function body may mention tables that are created later
         out.append(sql.SQL("SET LOCAL check_function_bodies = off"))

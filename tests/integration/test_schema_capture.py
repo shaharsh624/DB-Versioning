@@ -198,7 +198,7 @@ def test_missing_schema(create_database):
 
 REFUSED = [
     ("CREATE TABLE t (a int)", "has no primary key"),
-    ("CREATE AGGREGATE agg(int) (sfunc = int4pl, stype = int)", "aggregate agg(integer)"),
+    ("CREATE AGGREGATE mx(int) (sfunc = int4larger, stype = int, sortop = >)", "aggregate mx(integer): only ordinary"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE VIEW v AS SELECT * FROM t; ALTER VIEW v ALTER id SET DEFAULT 1",
      "column defaults on a view"),
     ("CREATE FUNCTION one() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;"
@@ -210,13 +210,13 @@ REFUSED = [
     ("CREATE SCHEMA aux; CREATE FUNCTION aux.trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';"
      "CREATE TABLE t (id int PRIMARY KEY); CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION aux.trg()",
      "depends on function aux.trg()"),
-    ("CREATE TYPE pair AS (a int, b int); CREATE DOMAIN dp AS pair", "domain dp: its base type"),
+    ("CREATE TYPE pair AS (a int, b point); CREATE DOMAIN dp AS pair", "composite type pair"),
     ("CREATE DOMAIN dv AS int; ALTER DOMAIN dv ADD CONSTRAINT pos CHECK (VALUE > 0) NOT VALID", "NOT VALID"),
     ('CREATE DOMAIN dc AS text COLLATE "C"', "domain dc: a non-default collation"),
-    ("CREATE TYPE pair AS (a int, b int)", "composite type"),
-    ("CREATE TYPE r AS RANGE (subtype = int4)", "range type r"),
-    ("CREATE TYPE r AS RANGE (subtype = int4); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),
-    ("CREATE TYPE pair AS (a int, b int); CREATE TABLE t (id int PRIMARY KEY, p pair)", "composite type pair"),
+    ("CREATE TYPE pair AS (a int, b point)", "composite type pair: field(s) b point"),
+    ("CREATE TYPE r AS RANGE (subtype = tsvector)", "range type r: its subtype"),
+    ("CREATE TYPE r AS RANGE (subtype = tsvector); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),
+    ("CREATE TYPE pair AS (a int, b point); CREATE TABLE t (id int PRIMARY KEY, p pair)", "composite type pair"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE RULE nope AS ON DELETE TO t DO INSTEAD NOTHING", "rule nope"),
     ("CREATE TABLE t (id int, PRIMARY KEY (id)) PARTITION BY RANGE (id)", "partitioned table"),
     ("CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (x int) INHERITS (p)", "partitioning/inheritance"),
@@ -264,12 +264,12 @@ def test_invalid_index_is_refused(create_database):
 def test_every_problem_is_reported_at_once(create_database):
     with connect(create_database()) as c:
         c.execute("CREATE TABLE a (x int); CREATE TABLE b (id int PRIMARY KEY, m tsvector);"
-                  "CREATE TYPE pair AS (a int, b int)")
+                  "CREATE TYPE pair AS (a int, b point)")
         c.commit()
         with pytest.raises(UnsupportedSchemaError) as exc:
             capture_schema(c)
     text = str(exc.value)
-    assert "table a: has no primary key" in text and "tsvector" in text and "pair: composite" in text
+    assert "table a: has no primary key" in text and "tsvector" in text and "composite type pair" in text
     assert len(exc.value.problems) == 3
 
 

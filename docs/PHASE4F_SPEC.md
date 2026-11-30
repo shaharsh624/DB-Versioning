@@ -148,3 +148,16 @@ and refuses the commit as soon as two rows share a key or a key column holds NUL
 key is reported (identities do not carry over to the new key). A key-less table without a choice is refused
 with the list of usable constraints. Tested: round trip, identities kept, merge (including a natural-key
 collision), every warning and refusal above; 7 planted bugs.
+
+**F5 (decision 56).** Two new kinds in the schema-object framework: `type` (composite and user-defined range
+types, in a new first phase right after the enums, ordered by their dependencies) and `aggregate` (with the
+functions, ordered after the ones it is built from). Supported: composite types whose fields have versionable
+types (nested composites, enums, ranges, arrays of these); range types over versionable subtypes, with a
+non-default operator class or a built-in SUBTYPE_DIFF; ordinary aggregates with SFUNC, STYPE, FINALFUNC (and
+EXTRA/MODIFY), COMBINEFUNC, SSPACE, INITCOND and PARALLEL. Refused with a clear message: a composite with a
+domain field, a range with a CANONICAL function (C only) or a schema SUBTYPE_DIFF function, ordered-set,
+moving-window, serialising and sort-operator aggregates. The constructor functions PostgreSQL makes for a
+range type are not captured separately (they come back with the type). A rebuild now drops each phase in
+reverse dependency order (an aggregate before the function it is built from). Tested: restore with
+behaviour probes, a composite primary key, arrays, a view over the aggregates, a merge that rebuilds,
+a conflicting type; 5 planted bugs.

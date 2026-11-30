@@ -42,9 +42,11 @@ import psycopg
 
 from pgv.core.canonical import req_list, req_str, require_fields
 from pgv.errors import ManifestFormatError
+from pgv.postgres.serialization import SUPPORTED_BASE_TYPES, SUPPORTED_RANGE_TYPES
 
-PHASES = ("first", "before tables", "after tables", "after data")
-KINDS = ("function", "view", "materialized view", "matview index", "row security", "policy", "trigger", "comment")
+PHASES = ("types", "first", "before tables", "after tables", "after data")
+KINDS = ("type", "function", "aggregate", "view", "materialized view", "matview index", "row security", "policy",
+         "trigger", "comment")
 # creation order inside the "after data" phase (after the refreshes)
 _LATE_ORDER = {"matview index": 0, "row security": 1, "policy": 2, "trigger": 3, "comment": 4}
 
@@ -122,9 +124,19 @@ def capture_objects(conn: psycopg.Connection, ns: int, schema: str, domains: set
         SELECT p.oid, p.oid::regprocedure::text, p.prokind::text, l.lanname, p.prosqlbody IS NOT NULL,
                p.proacl IS NOT NULL
         FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
-        WHERE p.pronamespace = %s ORDER BY 2""", (ns,)).fetchall()
-    for oid, sig, _, _, _, _ in funcs:
-        keys[("pg_proc", oid)] = f"function:{sig}"
+        WHERE p.pronamespace = %s
+          -- functions PostgreSQL made itself as part of another object (a range type's constructors):
+          -- they come back with that object
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                          AND d.deptype = 'i')
+        ORDER BY 2""", (ns,)).fetchall()
+    for oid, sig, kind, _, _, _ in funcs:
+        keys[("pg_proc", oid)] = f"{'aggregate' if kind == 'a' else 'function'}:{sig}"
+    for oid, name in conn.execute("""
+            SELECT t.oid, t.typname FROM pg_type t LEFT JOIN pg_class c ON c.oid = t.typrelid
+            WHERE t.typnamespace = %s AND (t.typtype = 'r' OR (t.typtype = 'c' AND c.relkind = 'c'))""", (ns,)):
+        keys[("pg_type", oid)] = f"type:{name}"
+    pg_catalog = conn.execute("SELECT 'pg_catalog'::regnamespace::oid").fetchone()[0]
 
     def deps_of(catalog: str, oid: int, via_rewrite: bool = False) -> tuple[str, ...]:
         if via_rewrite:                            # a view's dependencies hang off its rewrite rule
@@ -139,9 +151,73 @@ def capture_objects(conn: psycopg.Connection, ns: int, schema: str, domains: set
         me = keys.get((catalog, oid))
         return tuple(sorted({keys[r] for r in rows if r in keys and keys[r] != me}))
 
-    # functions and procedures
+    def type_ok(typoid: int) -> bool:
+        """Can a field/subtype of this type be saved and recreated exactly (and created in time)?"""
+        name, kind, nsp, relkind = conn.execute("""
+            SELECT coalesce(et.typname, t.typname), coalesce(et.typtype, t.typtype)::text,
+                   coalesce(et.typnamespace, t.typnamespace), coalesce(ec.relkind, c.relkind)::text
+            FROM pg_type t
+            LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
+            LEFT JOIN pg_class c ON c.oid = t.typrelid LEFT JOIN pg_class ec ON ec.oid = et.typrelid
+            WHERE t.oid = %s""", (typoid,)).fetchone()
+        if nsp == pg_catalog:
+            return (kind == "b" and name in SUPPORTED_BASE_TYPES) or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES)
+        return nsp == ns and (kind == "e" or kind in ("r", "m") or (kind == "c" and relkind == "c"))
+
+    # composite types (CREATE TYPE x AS (...)): created right after the enums (decision 56)
+    for oid, name, relid, ident in conn.execute("""
+            SELECT t.oid, t.typname, t.typrelid, quote_ident(t.typname) FROM pg_type t
+            JOIN pg_class c ON c.oid = t.typrelid
+            WHERE t.typnamespace = %s AND t.typtype = 'c' AND c.relkind = 'c' ORDER BY t.typname""", (ns,)):
+        attrs = conn.execute("""
+            SELECT quote_ident(a.attname), format_type(a.atttypid, a.atttypmod), a.atttypid,
+                   a.attcollation <> t.typcollation
+            FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+            WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum""", (relid,)).fetchall()
+        bad = [f"{a} {t}" for a, t, toid, coll in attrs if coll or not type_ok(toid)]
+        if bad:
+            problems.append(f"composite type {name}: field(s) {', '.join(bad)} cannot be versioned (unsupported type, "
+                            f"a domain, or a non-default collation)")
+            continue
+        objs.append(SchemaObject("type", name, "types",
+                                 (f"CREATE TYPE {ident} AS ({', '.join(f'{a} {t}' for a, t, _, _ in attrs)})",),
+                                 (f"DROP TYPE {ident}",), deps_of("pg_class", relid)))
+
+    # user-defined range types (CREATE TYPE r AS RANGE (...))
+    for (oid, name, ident, subtype, suboid, opc, opc_default, collation, canonical, subdiff, subdiff_ns,
+         multi) in conn.execute("""
+            SELECT t.oid, t.typname, quote_ident(t.typname), format_type(r.rngsubtype, NULL), r.rngsubtype,
+                   quote_ident(opc.opcname), opc.opcdefault, r.rngcollation <> st.typcollation,
+                   r.rngcanonical <> 0, r.rngsubdiff::regproc::text, sd.pronamespace, quote_ident(mt.typname)
+            FROM pg_range r JOIN pg_type t ON t.oid = r.rngtypid JOIN pg_type st ON st.oid = r.rngsubtype
+            JOIN pg_opclass opc ON opc.oid = r.rngsubopc
+            LEFT JOIN pg_proc sd ON sd.oid = r.rngsubdiff
+            JOIN pg_type mt ON mt.oid = r.rngmultitypid
+            WHERE t.typnamespace = %s ORDER BY t.typname""", (ns,)):
+        if canonical:
+            problems.append(f"range type {name}: a CANONICAL function is not supported (it must be written in C)")
+            continue
+        if not type_ok(suboid) or collation:
+            problems.append(f"range type {name}: its subtype {subtype} cannot be versioned")
+            continue
+        if subdiff != "-" and subdiff_ns != pg_catalog:
+            problems.append(f"range type {name}: a SUBTYPE_DIFF function of the schema is not supported "
+                            f"(built-in ones such as float8mi are)")
+            continue
+        opts = [f"SUBTYPE = {subtype}"] + ([] if opc_default else [f"SUBTYPE_OPCLASS = {opc}"]) \
+            + ([f"SUBTYPE_DIFF = {subdiff}"] if subdiff != "-" else []) + [f"MULTIRANGE_TYPE_NAME = {multi}"]
+        objs.append(SchemaObject("type", name, "types", (f"CREATE TYPE {ident} AS RANGE ({', '.join(opts)})",),
+                                 (f"DROP TYPE {ident}",), deps_of("pg_type", oid)))
+
+    # functions, procedures and aggregates
     for oid, sig, kind, lang, atomic, acl in funcs:
         what = {"f": "function", "p": "procedure", "a": "aggregate", "w": "window function"}.get(kind, "routine")
+        if kind == "a":
+            agg = _aggregate(conn, oid, sig, pg_catalog, problems)
+            if agg is not None:
+                objs.append(SchemaObject("aggregate", sig, "before tables", (agg,), (f"DROP AGGREGATE {_agg_sig(sig)}",),
+                                         deps_of("pg_proc", oid)))
+            continue
         if kind not in ("f", "p"):
             problems.append(f"{what} {sig}: {what}s are not supported")
             continue
@@ -277,7 +353,42 @@ def capture_objects(conn: psycopg.Connection, ns: int, schema: str, domains: set
     return dict(sorted(out.items()))
 
 
-_COMMENT_TARGET = {"table": "TABLE", "table column": "COLUMN", "view": "VIEW", "view column": "COLUMN",
+def _agg_sig(sig: str) -> str:
+    return sig[:-2] + "(*)" if sig.endswith("()") else sig       # a zero-argument aggregate is agg(*)
+
+
+def _aggregate(conn, oid: int, sig: str, pg_catalog: int, problems: list[str]) -> str | None:
+    """CREATE AGGREGATE for an ordinary aggregate built from SQL/PL/pgSQL or built-in functions."""
+    (kind, mtrans, serial, deserial, sortop, trans, final, combine, stype, sspace, init, extra, modify,
+     parallel) = conn.execute("""
+        SELECT a.aggkind::text, a.aggmtransfn <> 0, a.aggserialfn <> 0, a.aggdeserialfn <> 0, a.aggsortop <> 0,
+               a.aggtransfn::regproc::text, a.aggfinalfn::regproc::text, a.aggcombinefn::regproc::text,
+               format_type(a.aggtranstype, NULL), a.aggtransspace, quote_literal(a.agginitval), a.aggfinalextra,
+               a.aggfinalmodify::text, p.proparallel::text
+        FROM pg_aggregate a JOIN pg_proc p ON p.oid = a.aggfnoid WHERE a.aggfnoid = %s""", (oid,)).fetchone()
+    if kind != "n" or mtrans or serial or deserial or sortop:
+        problems.append(f"aggregate {sig}: only ordinary aggregates are supported (no ordered-set, moving-window, "
+                        f"serialising or sort-operator aggregates)")
+        return None
+    opts = [f"SFUNC = {trans}", f"STYPE = {stype}"]
+    if final != "-":
+        opts.append(f"FINALFUNC = {final}")
+        if extra:
+            opts.append("FINALFUNC_EXTRA")
+        if modify != "r":
+            opts.append("FINALFUNC_MODIFY = " + {"s": "SHAREABLE", "w": "READ_WRITE"}[modify])
+    if combine != "-":
+        opts.append(f"COMBINEFUNC = {combine}")
+    if sspace:
+        opts.append(f"SSPACE = {sspace}")
+    if init is not None:
+        opts.append(f"INITCOND = {init}")
+    if parallel != "u":
+        opts.append("PARALLEL = " + {"s": "SAFE", "r": "RESTRICTED"}[parallel])
+    return f"CREATE AGGREGATE {_agg_sig(sig)} ({', '.join(opts)})"
+
+
+_COMMENT_TARGET = {"table": "TABLE", "composite type": "TYPE", "aggregate": "AGGREGATE", "table column": "COLUMN", "view": "VIEW", "view column": "COLUMN",
                    "materialized view": "MATERIALIZED VIEW", "materialized view column": "COLUMN",
                    "index": "INDEX", "sequence": "SEQUENCE", "function": "FUNCTION", "procedure": "PROCEDURE",
                    "type": "TYPE", "domain": "DOMAIN", "table constraint": "CONSTRAINT",

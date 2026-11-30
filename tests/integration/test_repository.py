@@ -99,7 +99,7 @@ def test_metadata_newer_than_pgv_is_refused(meta):
 
 def test_init_refuses_unsupported_database_and_leaves_nothing_behind(meta, store, create_database):
     bad = create_database()
-    run(bad, "CREATE TABLE no_key (a int); CREATE TYPE pair AS (a int, b int)")
+    run(bad, "CREATE TABLE no_key (a int); CREATE TYPE pair AS (a int, b point)")
     with pytest.raises(UnsupportedSchemaError) as exc:
         Repository.init(meta, store, "bad", bad)
     assert len(exc.value.problems) == 2

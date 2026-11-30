@@ -135,13 +135,17 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 if left:
                     conn.execute(sql.SQL("DROP SEQUENCE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, s) for s in left)))
-                for o in ordered(current.objects, "before tables"):   # they use the domains
+                for o in reversed(ordered(current.objects, "before tables")):   # they use the domains;
+                    # (reversed: an aggregate goes before the functions it is built from)
                     for stmt in o.drop:
                         conn.execute(stmt)
                 if current.domains:                            # before enums: a domain may be based on one
                     conn.execute(sql.SQL("DROP DOMAIN {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, d) for d in current.domains)))
-                for o in ordered(current.objects, "first"):  # after the tables and domains that call them
+                for o in reversed(ordered(current.objects, "first")):  # after the tables and domains
+                    for stmt in o.drop:
+                        conn.execute(stmt)
+                for o in reversed(ordered(current.objects, "types")):  # after everything that uses them
                     for stmt in o.drop:
                         conn.execute(stmt)
                 if current.enums:

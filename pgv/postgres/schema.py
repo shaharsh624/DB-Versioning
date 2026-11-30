@@ -321,7 +321,7 @@ def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) ->
         FROM pg_class c WHERE c.relnamespace = %s ORDER BY c.relname""", (ns,)).fetchall()
     for (name, kind, persistence, is_partition, rls, force_rls, options, tablespace, acl, replident,
          inherits, comment) in rows:
-        if kind in ("v", "m"):                  # captured by objects.py
+        if kind in ("v", "m", "c"):             # captured by objects.py (views; composite types, decision 56)
             if acl:
                 warnings.append(f"{_REL_KIND[kind]} {name}: GRANTs are not preserved")
             if tablespace:
@@ -358,8 +358,8 @@ def _check_other_objects(conn, ns: int, problems: list[str], warnings: list[str]
               AND t.typtype <> 'c'      -- row types of tables; standalone composites are reported as relations
             ORDER BY 1""", (ns,)):
         what = {"d": "domain", "r": "range type", "m": "multirange type", "b": "base type"}.get(typtype, "type")
-        if typtype == "m":
-            continue                          # reported together with its range type
+        if typtype in ("m", "r"):
+            continue                          # range types: captured by objects.py (decision 56)
         problems.append(f"{what} {name}: {what}s are not supported")
     for (table, name) in conn.execute("""
             SELECT c.relname, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
@@ -439,7 +439,7 @@ def _type_ok(name: str, kind: str, nsp: int, ns: int, pg_catalog: int, domains_h
     """Can a value of this (scalar) type be saved exactly?"""
     if nsp == pg_catalog:
         return (kind == "b" and name in SUPPORTED_BASE_TYPES) or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES)
-    return nsp == ns and (kind == "e" or (kind == "d" and name in domains_here))
+    return nsp == ns and (kind in ("e", "r", "m") or (kind == "d" and name in domains_here) or kind == "c")
 
 
 def _capture_domains(conn, ns: int, problems: list[str], warnings: list[str]) -> dict[str, Domain]:
@@ -629,6 +629,10 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
                 ok = False
         elif kind == "d" and nsp == ns:
             pass                     # the domain itself is checked (and refused if needed) by _capture_domains
+        elif kind in ("c", "r", "m") and nsp == ns and (kind != "c" or conn.execute(
+                "SELECT c.relkind = 'c' FROM pg_type t JOIN pg_class c ON c.oid = t.typrelid "
+                "WHERE t.typname = %s AND t.typnamespace = %s", (name, nsp)).fetchone()[0]):
+            pass                     # a composite / range type of the schema: checked by objects.py (decision 56)
         elif not (nsp == pg_catalog and ((kind == "b" and name in SUPPORTED_BASE_TYPES)
                                          or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES))):
             what = {"d": "domain", "c": "composite type", "r": "range type", "m": "multirange type",
