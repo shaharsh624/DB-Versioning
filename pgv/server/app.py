@@ -264,9 +264,10 @@ def create_app(cfg: ServerConfig) -> FastAPI:
     def audit_log(limit: int = 200, who: User = Depends(admin_required)):
         return accounts.audit_entries(min(max(limit, 1), 1000))
 
-    from pgv.server import browse, transfer
+    from pgv.server import browse, merge_requests, transfer
     app.include_router(transfer.router(app))
     app.include_router(browse.router(app))
+    app.include_router(merge_requests.router(app))
     _serve_web(app, cfg)
     return app
 

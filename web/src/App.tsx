@@ -1,12 +1,19 @@
 import { AppShell, Button, Group, Loader, Text, Title } from "@mantine/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, Route, Routes } from "react-router-dom";
+import { Link, Route, Routes, useParams } from "react-router-dom";
 import { api, ApiError, signOut, type Me } from "./api";
 import { Commit } from "./pages/Commit";
 import { Compare } from "./pages/Compare";
 import { Login } from "./pages/Login";
+import { MergeRequest } from "./pages/MergeRequest";
+import { NewMergeRequest } from "./pages/MergeRequests";
 import { Repo } from "./pages/Repo";
 import { Repos } from "./pages/Repos";
+
+function NewMR() {
+  const { repo = "" } = useParams();
+  return <NewMergeRequest repo={repo} />;
+}
 
 export function App() {
   const qc = useQueryClient();
@@ -42,6 +49,8 @@ export function App() {
             <Route path="/repos/:repo" element={<Repo />} />
             <Route path="/repos/:repo/commits/:id" element={<Commit />} />
             <Route path="/repos/:repo/compare" element={<Compare />} />
+            <Route path="/repos/:repo/merge-requests/new" element={<NewMR />} />
+            <Route path="/repos/:repo/merge-requests/:id" element={<MergeRequest />} />
             <Route path="*" element={<Text>Not found.</Text>} />
           </Routes>
         )}

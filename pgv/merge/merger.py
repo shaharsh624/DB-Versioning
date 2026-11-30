@@ -92,9 +92,25 @@ def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, o
         repo.meta.publish(repo.id, theirs, decode_commit(repo.store.get(theirs, ObjectKind.COMMIT)), branch,
                           expected=head)
         return _update_worktree(ws, branch, MergeResult("fast-forward", theirs, head))
+    result = merge_heads(repo, ws, branch, head, theirs, source_label=source, author=author, message=message,
+                         prefer=prefer, dry_run=dry_run, limit=limit, op_id=op_id)
+    if result.kind != "merge":
+        return result
+    return _update_worktree(ws, branch, result)
+
+
+def merge_heads(repo, scratch_ws: Workspace, branch: str, head: str, theirs: str, *, source_label: str, author: str,
+                message: str | None = None, prefer: str | None = None, dry_run: bool = False,
+                limit: int = DEFAULT_DIFF_ROW_LIMIT, op_id: int | None = None, resolutions=None) -> MergeResult:
+    """Merge commit `theirs` into `branch` (currently at `head`): plan, build and validate in a scratch
+    database on `scratch_ws`'s server, capture, then publish the branch with a compare-and-swap.
+    Used by `pgv merge` (then the working database is updated) and by the team server's merge
+    requests (no working database, Phase 5d).  Nothing is published before the last step."""
+    anc = Ancestry(repo.store)
     base = anc.merge_base(head, theirs)                  # CrissCrossError when ambiguous
     if base is None:
-        raise RepositoryError(f"{branch} and {source} share no history; they cannot be merged")
+        raise RepositoryError(f"{branch} and {source_label} share no history; they cannot be merged")
+    source = source_label
 
     b, o, t = commit_side(repo.store, base), commit_side(repo.store, head), commit_side(repo.store, theirs)
     merged_schema, schema_conflicts = merge_schemas(b.schema, o.schema, t.schema)
@@ -102,15 +118,17 @@ def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, o
         if dry_run:
             return MergeResult("dry run", None, base, conflicts=schema_conflicts)
         raise MergeConflictsError(schema_conflicts)
-    plan = plan_merge(b, o, t, merged_schema, prefer=prefer, limit=limit)
+    plan = plan_merge(b, o, t, merged_schema, prefer=prefer, limit=limit, **({"resolutions": resolutions}
+                                                                             if resolutions else {}))
     if plan.conflicts and not dry_run:
         raise MergeConflictsError(plan.conflicts)
 
     scratch = f"{repo.info.name[:30]}_merge_{uuid.uuid4().hex[:10]}".lower()
     # recorded BEFORE it exists, so `doctor` can find and drop it if this process dies
-    repo.meta.set_operation_detail(op_id, f"branch={branch} scratch={scratch}")
-    ws._create_database(scratch)
-    scratch_dsn = make_conninfo(ws.server_dsn, dbname=scratch)
+    if op_id is not None:
+        repo.meta.set_operation_detail(op_id, f"branch={branch} scratch={scratch}")
+    scratch_ws._create_database(scratch)
+    scratch_dsn = make_conninfo(scratch_ws.server_dsn, dbname=scratch)
     try:
         with connect(scratch_dsn) as conn:
             if plan.conflicts:                                    # dry run with row conflicts: report them all
@@ -137,8 +155,8 @@ def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, o
             raise ObjectNotFoundError(f"{len(missing)} object(s) of the merge commit are not stored; nothing published")
         repo.meta.publish(repo.id, c.hash, commit, branch, expected=head)        # the branch only
     finally:
-        ws._drop(scratch)
-    return _update_worktree(ws, branch, MergeResult("merge", c.hash, base, plan.remaps, [], plan.changed_rows))
+        scratch_ws._drop(scratch)
+    return MergeResult("merge", c.hash, base, plan.remaps, [], plan.changed_rows)
 
 
 def _check_identities(plan, captured: Side) -> None:

@@ -42,3 +42,17 @@ test("a wrong password is refused", async ({ page }) => {
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByText("wrong username or password")).toBeVisible();
 });
+
+test("a writer opens a merge request, sees a clean preview and merges it", async ({ page }) => {
+  await signIn(page, "alice");
+  await page.getByRole("link", { name: "shop" }).click();
+  await page.getByRole("link", { name: "New merge request" }).click();
+  await page.getByRole("textbox", { name: "Merge", exact: true }).click();
+  await page.getByRole("option", { name: "feature" }).click();
+  await page.getByLabel("Title").fill("Bring in the feature");
+  await page.getByRole("button", { name: "Open merge request" }).click();
+  await expect(page.getByRole("heading", { name: /Bring in the feature/ })).toBeVisible();
+  await expect(page.getByText("clean", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Merge", exact: true }).click();
+  await expect(page.getByText("Merged", { exact: true })).toBeVisible();
+});

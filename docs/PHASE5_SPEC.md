@@ -158,6 +158,10 @@ Continue through the parts' gates (you review all parts together); push only `ph
 2. **One object store for all repositories on a server** (5b): objects are named by the SHA-256 of their content,
    so fetching one needs its name, which you only see in manifests of repositories you may read (or by having
    the content). Per-repository stores would be the stricter alternative, at the cost of no sharing.
+3. **Merge-request previews store no conflict details** (5d): only each conflict's kind, table, record identity
+   and columns, because details and keys can be row data and the metadata database is not encrypted. Details
+   are recomputed when someone with `view_data` asks (`GET .../conflicts`).
+4. **Readers may comment on merge requests; only writers (not the author) approve** (5d).
 
 ## As built
 
@@ -203,3 +207,14 @@ hidden, wrong password. **Bug found by the browser test and fixed:** "Sign out" 
 but the page stayed on the signed-in view. 4 planted bugs (the TypeScript code is covered by the component and
 browser tests, not by planted bugs, which would need a rebuild per bug).
 To build the UI: `cd web; npm install; npm run build` (the server serves it when `web/dist` exists).
+
+**5d (decision 65).** The merger's core is now `merge_heads()` (plan, scratch build, capture, compare-and-swap
+publish), used by `pgv merge` and by the server; a server merge gives exactly the content `pgv merge` gives
+(tested: same manifest). Merge requests (`pgv/server/merge_requests.py`, metadata migration v9): open, preview
+(the real merge in a scratch database on `scratch_dsn`, not published), comments, approvals (writers other than
+the author; an approval counts only for the source head it was given on), merge (only when the preview is clean
+and fresh and the target's required approvals are met), close. Previews and merges run after the HTTP answer and
+record their state; the UI polls. Two requests racing for one branch: the second is told its preview is out of
+date. UI: merge-request list and form on the repository page, a request page with preview, blockers,
+conflicts (details only with `view_data`), approvals, comments and the actions. Tests: 5 API scenarios on real
+PostgreSQL, a browser scenario (open and merge through the UI), 6 planted bugs.
