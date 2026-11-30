@@ -63,3 +63,13 @@ Status key: **Decided** (in context.md/plan.md), **Approved** (agreed in review)
 | 56 | Composite types, user-defined range types, SQL/PL/pgSQL aggregates as versioned schema objects, each after a round-trip and a merge test | Approved (Phase 4f) |
 | 57 | Retention by rewriting history is deferred (gc already removes what no branch reaches) | Approved (Phase 4f) |
 | 58 | Table exclusion and column masking | Recommendation was "only if needed now": NOT built in 4f; revisit when needed |
+| 59 | Team server = hub: FastAPI app reusing pgv core; server metadata DB + object store + scratch PostgreSQL; jobs for long operations | Approved (Phase 5) |
+| 60 | Local users (Argon2id), API tokens (hashed, shown once), browser sessions with CSRF protection; roles read/write/admin per repository; audit log without row values; plain HTTP refused off localhost | Approved (Phase 5) |
+| 61 | Server object store encrypted at rest with the server's own key; client end-to-end encryption stays for folder/S3 remotes | Approved (Phase 5) |
+| 62 | HTTPS remote transport; the server is the only writer of its store and metadata; branch protection enforced on push | Approved (Phase 5) |
+| 63 | Versioned JSON REST API with OpenAPI; React + TypeScript + Vite + Mantine UI served by the same server | Approved (Phase 5) |
+| 64 | Row values only with the `view_data` permission, enforced by the server; without it changed rows appear by record identity, not by key | Approved (Phase 5) |
+| 65 | Merge requests with server-side previews and merges; branch protection; default 0 approvals; comments | Approved (Phase 5) |
+| 66 | Per-conflict resolutions (ours / theirs / edit), validated in the scratch database, stored on the merge request, also usable from the CLI | Approved (Phase 5) |
+| 67 | `--json` output + documented exit codes; GitHub Action tested locally | Approved (Phase 5) |
+| 68 | Order 5a-5f, each with tests (API on real PostgreSQL, Vitest, Playwright Chromium) and a gate; overnight 2026-11-30 the user allowed continuing through gates, pushing feature branches only, and safest-choice decisions marked for confirmation | Approved (Phase 5) |

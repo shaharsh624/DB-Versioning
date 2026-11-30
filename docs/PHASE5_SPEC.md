@@ -1,4 +1,4 @@
-# Phase 5: team server, web interface, CI (PROPOSED, not approved)
+# Phase 5: team server, web interface, CI (APPROVED 2026-11-30)
 
 Plan section 13, Phase 5: "REST API; web UI for commit history, schema/data diffs and conflicts;
 collaboration and permissions; CI/CD integrations; remote object storage". This document turns your
@@ -113,7 +113,7 @@ end-to-end.
 | 61 | Server object store encrypted at rest with the server's own key (4f EncryptedStore); client end-to-end encryption stays for folder/S3 remotes | your answers |
 | 62 | HTTPS remote transport; the server is the only writer of its store and metadata; branch protection enforced on push | your answers |
 | 63 | Versioned JSON REST API with OpenAPI; React + TypeScript + Vite + Mantine UI served by the same server | your answers |
-| 64 | Row values only with the `view_data` permission, enforced by the server; without it rows appear by identity, not key | **new detail: please confirm** |
+| 64 | Row values only with the `view_data` permission, enforced by the server; without it rows appear by identity, not key | confirmed |
 | 65 | Merge requests with server-side previews and merges; branch protection; default 0 approvals; comments | your answers |
 | 66 | Per-conflict resolutions (ours / theirs / edit) as an engine feature, validated in the scratch database, stored on the merge request, also usable from the CLI | your answers |
 | 67 | `--json` + documented exit codes; GitHub Action tested locally | your answers |
@@ -145,3 +145,11 @@ end-to-end.
   notifications by e-mail, retention (decision 57) and masking (decision 58).
 * The server makes pgv a network service: it needs to be run, backed up (metadata database + object store +
   its encryption key) and updated. A lost server encryption key loses the server's data, as in 4f.
+
+## 6. Working agreement for the overnight run (2026-11-30)
+Continue through the parts' gates (you review all parts together); push only `phase-5*` branches, never
+`main`; Playwright may download Chromium only; a question only you can answer gets the safest choice
+(refuses or changes nothing irreversible), recorded below as "decided overnight, please confirm".
+
+### Decided overnight, please confirm
+(none yet)
