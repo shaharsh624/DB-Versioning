@@ -30,6 +30,7 @@ from pgv.errors import ManifestFormatError
 
 MANIFEST_FORMAT = "pgv-manifest/1"     # every table keyed by one integer column (byte-identical to Phase 1)
 MANIFEST_FORMAT_2 = "pgv-manifest/2"   # some table has a uuid / hash / composite key (Phase 4c)
+MANIFEST_FORMAT_3 = "pgv-manifest/3"   # every chunk also carries the SHA-256 of its rows' text (4f, decision 53)
 KEY_KINDS = ("int", "uuid", "hash")
 COMMIT_FORMAT = "pgv-commit/1"
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -42,6 +43,8 @@ class ChunkRef:
     bucket: int
     hash: str
     rows: int
+    digest: str | None = None        # SHA-256 of the chunk's COPY lines (format 3): lets an unchanged key
+                                     # range be recognised, and its chunk reused, WITHOUT opening the chunk
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,8 @@ class TableEntry:
             req_int(c.bucket, "bucket")
             req_hash(c.hash, "chunk hash")
             req_int(c.rows, "chunk rows", 1)
+            if c.digest is not None:
+                req_hash(c.digest, "chunk row digest")
             if prev is not None and c.bucket <= prev:
                 raise ManifestFormatError(f"chunk buckets not strictly increasing ({prev} then {c.bucket})")
             prev = c.bucket
@@ -125,16 +130,21 @@ class Manifest:
 
 
 def encode_manifest(m: Manifest) -> bytes:
-    v2 = not all(t.simple for t in m.tables.values())
+    # format 3 only when EVERY chunk has its row digest (what every capture now writes); a manifest
+    # built without them keeps the older format byte for byte
+    chunks = [c for t in m.tables.values() for c in t.chunks]
+    v3 = bool(chunks) and all(c.digest is not None for c in chunks)
+    v2 = v3 or not all(t.simple for t in m.tables.values())
 
     def table(t: TableEntry) -> dict:
         out = {"pk": t.pk[0] if len(t.pk) == 1 else list(t.pk), "columns": list(t.columns), "width": t.width,
-               "rows": t.rows, "digest": t.digest, "chunks": [[c.bucket, c.hash, c.rows] for c in t.chunks]}
+               "rows": t.rows, "digest": t.digest,
+               "chunks": [[c.bucket, c.hash, c.rows] + ([c.digest] if v3 else []) for c in t.chunks]}
         if v2:
             out["key"] = t.key_kind
         return out
     return canonical_json({
-        "format": MANIFEST_FORMAT_2 if v2 else MANIFEST_FORMAT,
+        "format": MANIFEST_FORMAT_3 if v3 else MANIFEST_FORMAT_2 if v2 else MANIFEST_FORMAT,
         "schema": m.schema,
         "tables": {name: table(t) for name, t in m.tables.items()},
         "sequences": {name: [s.last_value, s.is_called] for name, s in m.sequences.items()},
@@ -144,10 +154,11 @@ def encode_manifest(m: Manifest) -> bytes:
 def decode_manifest(blob: bytes) -> Manifest:
     d = parse_canonical(blob, "manifest")
     require_fields(d, {"format", "schema", "tables", "sequences"}, "manifest")
-    if d["format"] not in (MANIFEST_FORMAT, MANIFEST_FORMAT_2):
+    if d["format"] not in (MANIFEST_FORMAT, MANIFEST_FORMAT_2, MANIFEST_FORMAT_3):
         raise ManifestFormatError(f"unsupported manifest format {d['format']!r} (this pgv reads "
-                                  f"{MANIFEST_FORMAT} and {MANIFEST_FORMAT_2})")
-    v2 = d["format"] == MANIFEST_FORMAT_2
+                                  f"{MANIFEST_FORMAT}, {MANIFEST_FORMAT_2} and {MANIFEST_FORMAT_3})")
+    v3 = d["format"] == MANIFEST_FORMAT_3
+    v2 = v3 or d["format"] == MANIFEST_FORMAT_2
     if not isinstance(d["tables"], dict) or not isinstance(d["sequences"], dict):
         raise ManifestFormatError("manifest tables/sequences must be objects")
     tables: dict[str, TableEntry] = {}
@@ -160,9 +171,10 @@ def decode_manifest(blob: bytes) -> Manifest:
             raise ManifestFormatError(f"table {name!r}: columns and chunks must be lists")
         chunks = []
         for c in t["chunks"]:
-            if not (isinstance(c, list) and len(c) == 3):
-                raise ManifestFormatError(f"table {name!r}: chunk entry {c!r} must be [bucket, hash, rows]")
-            chunks.append(ChunkRef(c[0], c[1], c[2]))
+            if not (isinstance(c, list) and len(c) == (4 if v3 else 3)):
+                raise ManifestFormatError(f"table {name!r}: chunk entry {c!r} must be [bucket, hash, rows"
+                                          f"{', row digest' if v3 else ''}]")
+            chunks.append(ChunkRef(c[0], c[1], c[2], req_hash(c[3], "chunk row digest") if v3 else None))
         pk = (req_str(t["pk"], "pk"),) if isinstance(t["pk"], str) else             tuple(req_str(x, "pk column") for x in req_list(t["pk"], "pk"))
         if isinstance(t["pk"], list) and len(pk) < 2:
             raise ManifestFormatError(f"table {name!r}: a one-column primary key is written as a string")
@@ -175,6 +187,17 @@ def decode_manifest(blob: bytes) -> Manifest:
             raise ManifestFormatError(f"sequence {name!r} must be [last_value, is_called]")
         seqs[name] = SequenceState(s[0], s[1])
     return Manifest(d["schema"], tables, seqs)
+
+
+def same_state(a: Manifest, b: Manifest) -> bool:
+    """The same database state, whatever the manifest format: the chunks' row digests (format 3)
+    describe the chunks, they are not part of the state.  So the first commit after upgrading pgv
+    still says "nothing to commit" for an unchanged database."""
+    def plain(m: Manifest):
+        return (m.schema, m.sequences, {n: (t.pk, t.columns, t.width, t.rows, t.digest, t.key_kind,
+                                            tuple((c.bucket, c.hash, c.rows) for c in t.chunks))
+                                        for n, t in m.tables.items()})
+    return plain(a) == plain(b)
 
 
 # -- commit ---------------------------------------------------------------------

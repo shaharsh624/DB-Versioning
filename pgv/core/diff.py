@@ -131,11 +131,11 @@ class OverlayStore:
 
 @contextmanager
 def working_side(conn: psycopg.Connection, store: ObjectStore, schema: str,
-                 parent: Manifest | None) -> Iterator[Side]:
+                 parent: Manifest | None, chosen_keys: dict | None = None) -> Iterator[Side]:
     """Capture the database behind `conn` into a temporary store (deleted on exit)."""
     with tempfile.TemporaryDirectory(prefix="pgv-diff-") as tmp:
         overlay = OverlayStore(store, LocalObjectStore(tmp))
-        snap = snapshot(conn, overlay, schema, parent)
+        snap = snapshot(conn, overlay, schema, parent, chosen_keys=chosen_keys)
         yield Side("working database", snap.manifest, snap.schema, overlay)
 
 

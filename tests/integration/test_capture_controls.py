@@ -1,6 +1,9 @@
 """Long captures: progress, timeout, cancellation, Ctrl-C, slow warning (Phase 4a, decision 40)."""
 from __future__ import annotations
 
+import threading
+import time
+
 import psycopg
 import pytest
 
@@ -52,19 +55,38 @@ def test_a_timeout_cancels_the_capture_and_publishes_nothing(repo_and_source):
     assert_nothing_happened(repo, source, "QueryCanceled")
 
 
-def test_cancelling_from_another_session_mid_copy(repo_and_source):
+def test_cancelling_from_another_session_mid_capture(repo_and_source):
+    """Deterministic (4f, F1): another session holds a lock on table b, so the capture (already inside
+    its snapshot transaction: it waits on b while reading the schema, because some of PostgreSQL's
+    definition functions open the table) is visibly WAITING inside PostgreSQL; only then is it cancelled.  (The first version
+    cancelled when the first chunk was cut, and lost the race whenever PostgreSQL had already sent
+    the whole table into the client's buffer: nothing was left to cancel.)"""
     repo, source = repo_and_source
     db = conninfo_to_dict(source)["dbname"]
-    done = []
+    seen: dict[str, int] = {}
+    cancelled = threading.Event()
+    with connect(source) as locker:
+        locker.execute("LOCK TABLE b IN ACCESS EXCLUSIVE MODE")          # held until this block ends
+        me = locker.execute("SELECT pg_backend_pid()").fetchone()[0]
 
-    def cancel_once(table, rows):
-        if not done:
-            done.append(1)
+        def cancel_when_waiting() -> None:
             with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
-                c.execute("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = %s "
-                          "AND pid <> pg_backend_pid() AND state = 'active'", (db,))
-    with pytest.raises(psycopg.errors.QueryCanceled):
-        repo.commit(source, "cancelled", "t", progress=cancel_once)
+                for _ in range(600):                                     # up to 60 s
+                    row = c.execute("SELECT pid FROM pg_stat_activity WHERE datname = %s AND pid <> %s "
+                                    "AND wait_event_type = 'Lock'", (db, me)).fetchone()
+                    if row:
+                        c.execute("SELECT pg_cancel_backend(%s)", (row[0],))
+                        cancelled.set()
+                        return
+                    time.sleep(0.1)
+        watcher = threading.Thread(target=cancel_when_waiting)
+        watcher.start()
+        try:
+            with pytest.raises(psycopg.errors.QueryCanceled):
+                repo.commit(source, "cancelled", "t", progress=lambda t, n: seen.__setitem__(t, n))
+        finally:
+            watcher.join()
+    assert cancelled.is_set() and "public.b" not in seen                 # cancelled while waiting, mid-capture
     assert_nothing_happened(repo, source, "QueryCanceled")
 
 

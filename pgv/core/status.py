@@ -54,8 +54,10 @@ class StatusReport:
 
 
 def status(conn: psycopg.Connection, store: ObjectStore, schema: str, head: str | None,
-           parent: Manifest | None, *, max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES) -> StatusReport:
-    snap = snapshot(conn, ReadOnlyStore(store), schema, parent, max_chunk_bytes=max_chunk_bytes)
+           parent: Manifest | None, *, max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+           chosen_keys: dict | None = None) -> StatusReport:
+    snap = snapshot(conn, ReadOnlyStore(store), schema, parent, max_chunk_bytes=max_chunk_bytes,
+                    chosen_keys=chosen_keys)
     m = snap.manifest
     report = StatusReport(head, warnings=snap.warnings)
     old_tables = parent.tables if parent else {}

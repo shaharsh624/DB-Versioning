@@ -64,6 +64,7 @@ class TableStats:
     deleted: int = 0
     chunks: int = 0
     chunks_written: int = 0
+    reused_unread: int = 0    # chunks reused without opening them (same row digest as the parent's)
 
 
 @dataclass
@@ -121,7 +122,8 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
              max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
              identity_hints: dict[str, dict[int, UUID]] | None = None,
              progress: Callable[[str, int], None] | None = None, timeout: str | None = None,
-             slow_after: float = SLOW_CAPTURE_SECONDS, parent_commit: str | None = None) -> SnapshotResult:
+             slow_after: float = SLOW_CAPTURE_SECONDS, parent_commit: str | None = None,
+             chosen_keys: dict | None = None) -> SnapshotResult:
     """Capture `schema` into `store`.  Writes chunk and schema objects only;
     the caller writes the manifest/commit and publishes (see repository.py).
 
@@ -144,7 +146,7 @@ def snapshot(conn: psycopg.Connection, store: ObjectStore, schema: str = "public
     with consistent_read(conn):
         if timeout:
             conn.execute("SELECT set_config('statement_timeout', %s, true)", (timeout,))
-        cap = capture_schema(conn, schema)
+        cap = capture_schema(conn, schema, chosen_keys=chosen_keys)
         put = store.put(ObjectKind.SCHEMA, encode_schema(cap.schema))
         result = SnapshotResult(Manifest(put.hash), cap.schema, put.hash, list(cap.warnings))
         _count(result, put)
@@ -291,6 +293,26 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
 
     def flush(bucket: int, keys: list, lines: list[bytes]) -> None:
         old_ref = parent_chunks.get(bucket)
+        data = b"".join(lines)
+        rows_digest = hashlib.sha256(data).hexdigest()
+        if (old_ref is not None and old_ref.digest == rows_digest and old_ref.rows == len(lines)
+                and hints is None and tracked is None):
+            # The same rows as the parent's chunk, and nothing can give them another identity (no merge
+            # hints, no tracking log for this table): the chunk would be byte-identical, so reuse it
+            # WITHOUT opening it (decision 53; saves a read, a decompress, a hash and, on Windows, the
+            # antivirus' first-read scan).
+            touch = getattr(store, "touch", None)
+            if touch is not None:
+                touch(old_ref.hash)
+            refs.append(ChunkRef(bucket, old_ref.hash, len(lines), rows_digest))
+            digest.update(data, len(lines))
+            stats.rows += len(lines)
+            stats.chunks += 1
+            stats.reused_unread += 1
+            seen_buckets.add(bucket)
+            if progress is not None:
+                progress(qname, stats.rows)
+            return
         old_blob, old_ids, old_lines = b"", {}, {}
         if old_ref is not None:
             old_blob = store.get(old_ref.hash, ObjectKind.CHUNK)      # verified by hash on read
@@ -350,7 +372,7 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
             if k not in current and old_ids[k] not in tmoved:
                 stats.deleted += 1
                 detector.note(detector.deleted, k, line)
-        chunk = Chunk(tuple(uuids), tuple(keys), b"".join(lines))
+        chunk = Chunk(tuple(uuids), tuple(keys), data)
         blob = encode_chunk(chunk)
         if old_ref is not None and blob == old_blob:
             h = old_ref.hash                                         # unchanged: reuse, write nothing
@@ -363,7 +385,7 @@ def _snapshot_table(conn, store: ObjectStore, schema: Schema, table: Table, prev
             if p.created:
                 stats.chunks_written += 1
             _count(result, p)
-        refs.append(ChunkRef(bucket, h, chunk.rows))
+        refs.append(ChunkRef(bucket, h, chunk.rows, rows_digest))
         digest.update(chunk.data, chunk.rows)
         stats.rows += chunk.rows
         stats.chunks += 1

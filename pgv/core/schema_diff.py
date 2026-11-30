@@ -68,6 +68,9 @@ def _table_changes(a: Table, b: Table, out: list[SchemaChange]) -> None:
     if a.pk != b.pk:
         out.append(SchemaChange("primary key", t, "changed",
                                 f"{a.pk} -> {b.pk} (record identities do not carry over to a new key column)"))
+    elif a.key_source != b.key_source:
+        out.append(SchemaChange("primary key", t, "changed", f"identified by {a.key_source or 'its primary key'}"
+                                                             f" -> {b.key_source or 'its primary key'}"))
     _keyed({c.name: c for c in a.constraints}, {c.name: c for c in b.constraints}, "constraint", f"{t}.", out,
            lambda x, y: "" if (x.kind, x.definition) == (y.kind, y.definition)
            else f"{x.definition} -> {y.definition}")

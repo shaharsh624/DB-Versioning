@@ -83,9 +83,10 @@ def _merge_table(b: Table, o: Table, t: Table, conflicts: list[SchemaConflict]) 
     before = len(conflicts)
     cols = _merge_keyed({c.name: c for c in b.columns}, {c.name: c for c in o.columns},
                         {c.name: c for c in t.columns}, "column", f"{name}.", conflicts)
-    pk, clash = _three_way(b.pk, o.pk, t.pk)
+    pk, clash = _three_way((b.pk, b.key_source), (o.pk, o.key_source), (t.pk, t.key_source))
     if clash:
         conflicts.append(SchemaConflict("primary key", name, f"ours uses {o.pk}, theirs uses {t.pk}"))
+    pk, source = pk if pk is not None else (o.pk, o.key_source)
     cons = _merge_keyed({c.name: c for c in b.constraints}, {c.name: c for c in o.constraints},
                         {c.name: c for c in t.constraints}, "constraint", f"{name}.", conflicts)
     idx = _merge_keyed({i.name: i for i in b.indexes}, {i.name: i for i in o.indexes},
@@ -98,7 +99,7 @@ def _merge_table(b: Table, o: Table, t: Table, conflicts: list[SchemaConflict]) 
         conflicts.append(SchemaConflict("primary key", name, f"the merged table lacks a column of its key {pk!r}"))
         return None
     return Table(name, tuple(cols[c] for c in order), pk, tuple(cons[k] for k in sorted(cons)),
-                 tuple(idx[k] for k in sorted(idx)))
+                 tuple(idx[k] for k in sorted(idx)), source)
 
 
 def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | None, list[SchemaConflict]]:

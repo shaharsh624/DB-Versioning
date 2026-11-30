@@ -7,9 +7,13 @@ table re-read and fingerprinted, schema re-captured, sequences compared).  Any
 failure rolls back and the database is exactly as before.
 
 Two modes:
-  reload   the schema is unchanged: drop only the foreign keys, TRUNCATE the
-           versioned tables, COPY the commit's rows back in, re-add the foreign
-           keys (PostgreSQL re-checks every row).  Tables keep their identity,
+  reload   the schema is unchanged: drop the foreign keys, then (decision 53)
+           the other keys, CHECKs and indexes, TRUNCATE the versioned tables, COPY
+           the commit's rows back in, and re-create them all, like a restore
+           (loading into tables without indexes is ~2x faster; PostgreSQL re-checks
+           every row as each constraint comes back).  If something depends on a
+           key (a view that groups by a primary key), PostgreSQL refuses to drop it
+           and the reload keeps keys and indexes in place: slower, same result.  Tables keep their identity,
            GRANTs and comments.  Triggers, policies and row-level security are
            taken off first and put back after loading (a trigger must not fire on
            reloaded rows, a FORCEd policy must not filter them); materialized
@@ -38,10 +42,29 @@ from pgv.errors import RepositoryError
 from pgv.postgres.connection import ensure_pinned
 from pgv.postgres.ddl import post_data, pre_data
 from pgv.postgres.objects import ordered
-from pgv.postgres.schema import capture_schema, encode_schema, pin_search_path
+from pgv.postgres.schema import capture_schema, chosen_keys_of, encode_schema, pin_search_path
 from pgv.storage.object_store import ObjectStore
 
 DEFAULT_LOCK_TIMEOUT = "5s"
+
+
+def _drop_keys_and_indexes(conn: psycopg.Connection, schema) -> bool:
+    """Drop primary keys, UNIQUE/exclusion constraints, CHECKs and the other indexes of every
+    versioned table (foreign keys are already gone).  In a savepoint: if PostgreSQL refuses
+    because something depends on one of them, nothing is dropped and False is returned."""
+    ns = schema.name
+    try:
+        with conn.transaction():
+            for t in schema.tables.values():
+                for c in t.constraints:
+                    if c.kind in ("p", "u", "x", "c"):
+                        conn.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
+                            sql.Identifier(ns, t.name), sql.Identifier(c.name)))
+                for i in t.indexes:
+                    conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(ns, i.name)))
+        return True
+    except psycopg.errors.DependentObjectsStillExist:
+        return False
 
 
 @dataclass
@@ -52,7 +75,7 @@ class ResetResult:
 
 
 def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connection, *,
-                   lock_timeout: str = DEFAULT_LOCK_TIMEOUT) -> ResetResult:
+                   lock_timeout: str = DEFAULT_LOCK_TIMEOUT, chosen_keys: dict | None = None) -> ResetResult:
     ensure_pinned(conn)
     loaded = load_commit(store, commit_hash)
     schema, manifest = loaded.schema, loaded.manifest
@@ -63,7 +86,8 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
             conn.execute("SELECT set_config('lock_timeout', %s, true)", (lock_timeout,))
             tracking.suspend(conn)                  # pgv's own writes are not changes to track
             pin_search_path(conn, ns)
-            current = capture_schema(conn, ns).schema          # refuses if the database holds unsupported objects
+            known = {**(chosen_keys or {}), **chosen_keys_of(schema)}      # keys chosen for key-less tables
+            current = capture_schema(conn, ns, chosen_keys=known).schema   # refuses unsupported objects
             if encode_schema(current) == loaded.schema_blob:
                 mode = "reload"
                 late = [o for o in ordered(schema.objects, "after data")
@@ -75,20 +99,25 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 for table, c in fks:
                     conn.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
                         sql.Identifier(ns, table), sql.Identifier(c.name)))
+                bare = _drop_keys_and_indexes(conn, schema)
                 if schema.tables:
                     conn.execute(sql.SQL("TRUNCATE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, t) for t in schema.tables)))
                 rows = sum(load_table(conn, store, schema, q, e) for q, e in manifest.tables.items())
-                for table, c in fks:                            # re-validates every row
-                    conn.execute(sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} ").format(
-                        sql.Identifier(ns, table), sql.Identifier(c.name)) + sql.SQL(c.definition))
+                if bare:                                        # keys, indexes, CHECKs, FKs: like a restore
+                    for stmt in post_data(schema, objects=False):
+                        conn.execute(stmt)
+                else:
+                    for table, c in fks:                        # re-validates every row
+                        conn.execute(sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} ").format(
+                            sql.Identifier(ns, table), sql.Identifier(c.name)) + sql.SQL(c.definition))
                 for o in ordered(schema.objects, "after tables"):
                     for stmt in o.refresh:
                         conn.execute(stmt)
                 for o in late:
                     for stmt in o.create:
                         conn.execute(stmt)
-                for o in ordered(schema.objects, "after data"):  # dropping a trigger/policy dropped its comment
+                for o in ordered(schema.objects, "after data"):  # dropped objects took their comments along
                     if o.kind == "comment":
                         for stmt in o.create:
                             conn.execute(stmt)
@@ -106,13 +135,17 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 if left:
                     conn.execute(sql.SQL("DROP SEQUENCE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, s) for s in left)))
-                for o in ordered(current.objects, "before tables"):   # they use the domains
+                for o in reversed(ordered(current.objects, "before tables")):   # they use the domains;
+                    # (reversed: an aggregate goes before the functions it is built from)
                     for stmt in o.drop:
                         conn.execute(stmt)
                 if current.domains:                            # before enums: a domain may be based on one
                     conn.execute(sql.SQL("DROP DOMAIN {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, d) for d in current.domains)))
-                for o in ordered(current.objects, "first"):  # after the tables and domains that call them
+                for o in reversed(ordered(current.objects, "first")):  # after the tables and domains
+                    for stmt in o.drop:
+                        conn.execute(stmt)
+                for o in reversed(ordered(current.objects, "types")):  # after everything that uses them
                     for stmt in o.drop:
                         conn.execute(stmt)
                 if current.enums:

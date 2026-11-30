@@ -24,6 +24,8 @@ Steps
 """
 from __future__ import annotations
 
+import hashlib
+
 from dataclasses import dataclass, field
 
 import psycopg
@@ -34,7 +36,7 @@ from pgv.core.manifest import Commit, Manifest, decode_commit, decode_manifest
 from pgv.errors import DataIntegrityError, ManifestFormatError, RestoreTargetNotEmptyError
 from pgv.postgres.connection import ensure_pinned, server_major
 from pgv.postgres.ddl import post_data, pre_data
-from pgv.postgres.schema import Schema, capture_schema, decode_schema, encode_schema, pin_search_path
+from pgv.postgres.schema import Schema, capture_schema, chosen_keys_of, decode_schema, encode_schema, pin_search_path
 from pgv.storage.object_store import ObjectKind, ObjectStore
 
 _SYSTEM_SCHEMAS = "('pg_catalog', 'information_schema')"
@@ -137,6 +139,9 @@ def load_table(conn: psycopg.Connection, store: ObjectStore, schema: Schema, qna
             if chunk.rows != ref.rows:
                 raise DataIntegrityError(f"{qname}: chunk {ref.hash[:12]} holds {chunk.rows} rows, "
                                          f"manifest says {ref.rows}")
+            if ref.digest is not None and hashlib.sha256(chunk.data).hexdigest() != ref.digest:
+                raise DataIntegrityError(f"{qname}: chunk {ref.hash[:12]}'s rows do not match the digest the "
+                                         f"manifest records")
             if not _keys_in_bucket(spec, chunk.keys, ref.bucket):
                 raise DataIntegrityError(f"{qname}: chunk {ref.hash[:12]} holds keys outside its range "
                                          f"(bucket {ref.bucket})")
@@ -166,7 +171,8 @@ def verify_loaded(conn: psycopg.Connection, loaded: LoadedCommit) -> None:
                 digest.update(spec.split_line(bytes(message))[1], 1)
         if digest.rows != entry.rows or digest.hexdigest() != entry.digest:
             raise DataIntegrityError(f"{qname}: data read back after restore differs from the commit")
-    if encode_schema(capture_schema(conn, schema.name).schema) != loaded.schema_blob:
+    if encode_schema(capture_schema(conn, schema.name, chosen_keys=chosen_keys_of(schema)).schema) \
+            != loaded.schema_blob:
         raise DataIntegrityError("schema read back after restore differs from the commit")
     for qname, want in manifest.sequences.items():
         got = conn.execute(sql.SQL("SELECT last_value, is_called FROM {}").format(

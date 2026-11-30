@@ -91,6 +91,16 @@ class LocalObjectStore:
             raise ObjectCorruptError(f"object {hash} is a {actual_kind!r} object, expected {kind.value!r}")
         return obj[sep + 1:]
 
+    # -- raw named bytes (encrypted remotes, decision 54: the name is not the content's hash) --------
+    def put_raw(self, name: str, data: bytes) -> None:
+        self._write_atomic(self.path_for(name), data)
+
+    def get_raw(self, name: str) -> bytes:
+        try:
+            return self.path_for(name).read_bytes()
+        except FileNotFoundError:
+            raise ObjectNotFoundError(f"object {name} is missing from {self.objects}") from None
+
     def touch(self, hash: str) -> None:
         """Mark an existing object as just used (garbage collection keeps recently
         used objects for a grace period, decision 38)."""
