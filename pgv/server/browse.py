@@ -15,7 +15,7 @@ import heapq
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from pgv.core.ancestry import Ancestry
-from pgv.core.diff import DEFAULT_DIFF_ROW_LIMIT, Diff, commit_side, diff
+from pgv.core.diff import DEFAULT_DIFF_ROW_LIMIT, commit_side, diff, diff_to_json
 from pgv.core.manifest import decode_commit
 from pgv.core.restorer import load_commit
 from pgv.core.verify import verify_commit
@@ -26,34 +26,7 @@ from pgv.storage.object_store import ObjectKind, is_object_hash
 MAX_ROWS = 1000
 
 
-def _key(k) -> str:
-    return k.decode("utf-8", "replace").replace("\t", ", ") if isinstance(k, bytes) else str(k)
-
-
-def diff_json(d: Diff, view_data: bool) -> dict:
-    """A Diff as JSON; without `view_data`, rows appear by record identity only (decision 64)."""
-    def row(r):
-        out = {"record": str(r.uuid)}
-        if view_data:
-            out.update(key=_key(r.key), values=r.values)
-        return out
-
-    def change(c):
-        out = {"record": str(c.uuid), "columns": [col for col, _, _ in c.columns]}
-        if view_data:
-            out.update(old_key=_key(c.old_key), new_key=_key(c.new_key),
-                       values={col: {"old": o, "new": n} for col, o, n in c.columns})
-        return out
-    tables = {}
-    for name, t in d.tables.items():
-        tables[name] = {"added": [row(r) for r in t.added], "removed": [row(r) for r in t.removed],
-                        "changed": [change(c) for c in t.changed], "key_changed": [change(c) for c in t.key_changed],
-                        "counts": {"added": len(t.added), "removed": len(t.removed), "changed": len(t.changed),
-                                   "key_changed": len(t.key_changed)}}
-    return {"old": d.old, "new": d.new, "view_data": view_data,
-            "schema": [{"what": c.what, "name": c.name, "change": c.change, "detail": c.detail} for c in d.schema],
-            "tables": tables, "tables_added": d.tables_added, "tables_removed": d.tables_removed,
-            "sequences": {n: [None if s is None else s.last_value for s in pair] for n, pair in d.sequences.items()}}
+diff_json = diff_to_json
 
 
 def router(app) -> APIRouter:
