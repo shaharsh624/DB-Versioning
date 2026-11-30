@@ -228,7 +228,17 @@ CREATE TABLE pgv_meta.server_settings (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7)    # MIGRATIONS[i] brings the database to version i + 1
+_V8 = r"""
+-- Phase 5b/5d: branch protection on the team server (decision 65). Opt-in per branch.
+CREATE TABLE pgv_meta.branch_protection (
+    repository_id      uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    branch             text NOT NULL,
+    required_approvals int NOT NULL DEFAULT 0 CHECK (required_approvals BETWEEN 0 AND 10),
+    PRIMARY KEY (repository_id, branch)
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)

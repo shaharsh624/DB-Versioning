@@ -152,7 +152,12 @@ Continue through the parts' gates (you review all parts together); push only `ph
 (refuses or changes nothing irreversible), recorded below as "decided overnight, please confirm".
 
 ### Decided overnight, please confirm
-(none yet)
+1. **Branch protection is opt-in** (5b): a repository admin protects a branch (`PUT /api/v1/repos/R/protection/B`);
+   nothing is protected by default, so the first push to an empty repository works. Protecting `main` by default
+   would be the stricter alternative.
+2. **One object store for all repositories on a server** (5b): objects are named by the SHA-256 of their content,
+   so fetching one needs its name, which you only see in manifests of repositories you may read (or by having
+   the content). Per-repository stores would be the stricter alternative, at the cost of no sharing.
 
 ## As built
 
@@ -170,3 +175,16 @@ refused at start-up. Metadata migration v7. CLI: `pgv serve --config`, `pgv serv
 against a real metadata database, 8 planted bugs (one first missed: the at-rest test only searched raw bytes,
 which zlib already hides; it now proves the bytes are not even decompressible and not stored under the
 object's own name).
+
+**5b (decision 62).** `https://host/api/v1/repos/NAME` remotes (`pgv/storage/http.py`): an object store and a
+metadata adapter over the API, so 4e's push/fetch/clone/partial clone work unchanged; token from `PGV_TOKEN` or
+`PGV_TOKEN_FILE`; plain http:// refused except to this machine. Server routes (`pgv/server/transfer.py`): info,
+refs, commit ids, batch "which objects are missing", object get/head/put, record commits, move a branch, branch
+protection. The server re-hashes every upload, records a commit only when every object it needs is present and its
+parents are known, moves a branch only as a fast-forward on its own history, never on a protected branch, and
+serves chunks only with `view_data`. The client re-checks every downloaded object. Metadata migration v8 (branch
+protection). **Bug found and fixed:** the client took any 404 on an object address for "object missing", so a
+permission refusal looked like a missing object. Tests: push/clone/partial clone through the real app, permissions,
+protection, interrupted push, forged uploads, incomplete commits, non-fast-forward, a dishonest network flipping a
+byte; 9 planted bugs. Honest limit: objects travel one request each (batched only for "which are missing"); fine
+for small teams, slow for very large first clones.
