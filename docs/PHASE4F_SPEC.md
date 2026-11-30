@@ -1,4 +1,4 @@
-# Phase 4f: closing Phase 4's loose ends (PROPOSED, not approved)
+# Phase 4f: closing Phase 4's loose ends (APPROVED 2026-11-30, decision 55 amended)
 
 Phase 4 (reliability and scale) is built and on `main`. These are the items it left open, with a
 proposal for each. Nothing here is built until you approve it. Decision numbers continue from 52.
@@ -63,6 +63,12 @@ columns**, you can choose it as the table's versioning key (`pgv key set TABLE C
 recorded in the schema object (so every commit knows how its rows were keyed) and the table is then handled
 exactly like a text/composite-key table from 4c (hash buckets, record UUIDs, merge by key). A table with no
 such constraint stays refused: pgv cannot tell its rows apart, and will not guess.
+
+**Amendment (your decision, 2026-11-30):** if the chosen constraint is later **removed or changed**, pgv must
+**warn** you, on every commit and in `status`. Because pgv never guesses identity, it then keeps keying the
+table by the recorded columns only while the data is still unique and NOT NULL on them (checked at every
+commit); as soon as two rows share a key (or a key column holds NULL), the commit is refused with a clear
+message naming the table, until you restore the constraint or choose another one.
 
 ## 5. F5: more schema objects through the 4c framework (decision 56)
 
