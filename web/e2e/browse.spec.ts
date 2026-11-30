@@ -1,0 +1,44 @@
+import { expect, test, type Page } from "@playwright/test";
+
+// Driven by tests/integration/test_web_e2e.py: a real pgv server, real PostgreSQL, two commits pushed.
+const PASSWORD = process.env.PGV_E2E_PASSWORD!;
+const SECRET = process.env.PGV_E2E_SECRET!;
+
+async function signIn(page: Page, user: string) {
+  await page.goto("/");
+  await page.getByLabel("Username").fill(user);
+  await page.getByLabel("Password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: "Repositories" })).toBeVisible();
+}
+
+async function openLatestCommit(page: Page) {
+  await page.getByRole("link", { name: "shop" }).click();
+  await expect(page.getByRole("cell", { name: "change the secret" })).toBeVisible();
+  await page.getByRole("row", { name: /change the secret/ }).getByRole("link").click();
+  await expect(page.getByRole("heading", { name: "change the secret" })).toBeVisible();
+}
+
+test("a reader with view_data browses history and sees the changed values", async ({ page }) => {
+  await signIn(page, "erin");
+  await openLatestCommit(page);
+  await expect(page.getByText(SECRET)).toBeVisible();
+  await expect(page.getByText("Row values hidden")).toHaveCount(0);
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+});
+
+test("a reader without view_data sees which rows changed, never a value", async ({ page }) => {
+  await signIn(page, "dana");
+  await openLatestCommit(page);
+  await expect(page.getByText("Row values hidden")).toBeVisible();
+  expect(await page.content()).not.toContain(SECRET);
+});
+
+test("a wrong password is refused", async ({ page }) => {
+  await page.goto("/");
+  await page.getByLabel("Username").fill("erin");
+  await page.getByLabel("Password").fill("not the password at all");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText("wrong username or password")).toBeVisible();
+});

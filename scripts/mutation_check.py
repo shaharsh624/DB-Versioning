@@ -819,6 +819,22 @@ MUTANTS = [
      '            if r.status_code == 409:',
      '            if False:',
      'tests/integration/test_server_remote.py::test_the_server_trusts_nothing_it_is_sent'),
+    ('p5c: changed values shown without view_data', 'pgv/server/browse.py',
+     '        if view_data:\n            out.update(old_key=',
+     '        if True:\n            out.update(old_key=',
+     'tests/integration/test_server_browse.py::test_a_reader_without_view_data_never_receives_a_value_or_a_key'),
+    ("p5c: added rows' keys shown without view_data", 'pgv/server/browse.py',
+     '        if view_data:\n            out.update(key=',
+     '        if True:\n            out.update(key=',
+     'tests/integration/test_server_browse.py::test_a_reader_without_view_data_never_receives_a_value_or_a_key'),
+    ('p5c: a commit of another repository is browsable', 'pgv/server/browse.py',
+     'WHERE repository_id = %s AND commit_id = %s",\n                             (info.id, ref))',
+     'WHERE commit_id = %s",\n                             (ref,))',
+     'tests/integration/test_server_browse.py::test_commits_of_another_repository_are_not_found'),
+    ('p5c: no Content-Security-Policy on the web UI', 'pgv/server/app.py',
+     '            response.headers["Content-Security-Policy"] = (',
+     '            response.headers["X-Unused"] = (',
+     'tests/integration/test_server_browse.py::test_every_page_carries_the_browser_security_headers'),
 ]
 
 
