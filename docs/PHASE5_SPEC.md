@@ -153,3 +153,20 @@ Continue through the parts' gates (you review all parts together); push only `ph
 
 ### Decided overnight, please confirm
 (none yet)
+
+## As built
+
+**5a (decisions 59-61).** `pgv/server/`: `config.py` (server.toml; passwords in connection strings refused;
+plain HTTP refused off 127.0.0.1), `accounts.py` (Argon2id passwords of at least 12 characters; tokens
+`pgvt_...` and sessions stored only as SHA-256; permissions read/write/admin + view_data; audit), `app.py`
+(FastAPI under `/api/v1`, OpenAPI at `/api/v1/docs`): sign-in/out, me, tokens, users (server admins),
+repositories, permissions (repository admins), audit (server admins). Session cookie HttpOnly, SameSite=Lax,
+Secure under TLS; every cookie request that changes something needs `X-CSRF-Token`. Same answer for a wrong
+username and a wrong password, and the same time (a dummy hash is checked); 10 failed sign-ins in 15 minutes
+lock a username for the rest of that window. A repository you may not access answers 404 whether it exists
+or not. Disabling a user or changing a password ends their sessions; disabling also revokes their tokens.
+The server store is encrypted with the server's key (`PGV_SERVER_ENCRYPTION_KEY_FILE`); a different key is
+refused at start-up. Metadata migration v7. CLI: `pgv serve --config`, `pgv server create-admin`. Tests
+against a real metadata database, 8 planted bugs (one first missed: the at-rest test only searched raw bytes,
+which zlib already hides; it now proves the bytes are not even decompressible and not stored under the
+object's own name).
