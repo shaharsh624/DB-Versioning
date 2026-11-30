@@ -32,7 +32,7 @@ from uuid import UUID
 import psycopg
 
 from pgv.core import tracking
-from pgv.core.manifest import Commit, decode_commit, encode_commit, encode_manifest
+from pgv.core.manifest import Commit, decode_commit, encode_commit, encode_manifest, same_state
 from pgv.core.metadata import MetadataStore, RepositoryInfo, Worktree
 from pgv.core.restorer import RestoreResult, load_commit, restore
 from pgv.core.snapshotter import DEFAULT_MAX_CHUNK_BYTES, SnapshotResult, TableStats, snapshot
@@ -40,7 +40,7 @@ from pgv.core.status import StatusReport, status as compute_status
 from pgv.core.verify import VerifyReport, verify_commit
 from pgv.errors import BranchMovedError, NothingToCommitError, ObjectNotFoundError, PgvError, RepositoryError
 from pgv.postgres.connection import connect, consistent_read, database_identity, server_major
-from pgv.postgres.schema import capture_schema
+from pgv.postgres.schema import capture_schema, chosen_keys_of
 from pgv.storage.object_store import ObjectKind, ObjectStore, is_object_hash
 
 log = logging.getLogger("pgv")
@@ -121,6 +121,36 @@ class Repository:
             return ref
         raise RepositoryError(f"{ref!r} is neither a branch of repository {self.info.name!r} nor a stored commit")
 
+    # -- chosen keys (decision 55) ----------------------------------------------------
+    def chosen_keys(self, base: str | None) -> dict[str, tuple[str, tuple[str, ...]]]:
+        """Keys chosen for tables without a primary key: those recorded in `base`'s schema, updated
+        by choices made since (`pgv key set`)."""
+        out = chosen_keys_of(load_commit(self.store, base).schema) if base else {}
+        out.update(self.meta.chosen_keys(self.id))
+        return out
+
+    def choose_key(self, source_dsn: str, table: str, constraint: str) -> tuple[str, ...]:
+        """Identify `table` (which has no primary key) by its UNIQUE constraint `constraint`, whose
+        columns must all be NOT NULL.  Takes effect at the next commit."""
+        from pgv.postgres.schema import unique_key_candidates
+        with connect(source_dsn) as conn:
+            row = conn.execute("SELECT c.oid, EXISTS (SELECT 1 FROM pg_constraint p WHERE p.conrelid = c.oid "
+                               "AND p.contype = 'p') FROM pg_class c WHERE c.relnamespace = %s::regnamespace "
+                               "AND c.relname = %s AND c.relkind = 'r'", (self.info.schema_name, table)).fetchone()
+            if row is None:
+                raise RepositoryError(f"no table {table!r} in schema {self.info.schema_name!r}")
+            if row[1]:
+                raise RepositoryError(f"table {table!r} has a primary key, which already identifies its rows")
+            found = unique_key_candidates(conn, row[0]).get(constraint)
+        if found is None:
+            raise RepositoryError(f"table {table!r} has no UNIQUE constraint named {constraint!r}")
+        cols, not_null = found
+        if not not_null:
+            raise RepositoryError(f"constraint {constraint!r} has a column that allows NULL; rows with NULL there "
+                                  f"cannot be told apart (make the columns NOT NULL first)")
+        self.meta.set_chosen_key(self.id, table, constraint, cols)
+        return cols
+
     # -- commit --------------------------------------------------------------------
     def commit(self, source_dsn: str, message: str, author: str, branch: str = "main", *,
                base: str | None | object = HEAD, worktree: str | None = None,
@@ -159,9 +189,9 @@ class Repository:
             pg_major = server_major(conn)
             snap: SnapshotResult = snapshot(conn, self.store, self.info.schema_name, parent_manifest,
                                             max_chunk_bytes=max_chunk_bytes, progress=progress, timeout=timeout,
-                                            parent_commit=head)
+                                            parent_commit=head, chosen_keys=self.chosen_keys(head))
         manifest_blob = encode_manifest(snap.manifest)
-        if parent_manifest is not None and manifest_blob == encode_manifest(parent_manifest) and not allow_empty:
+        if parent_manifest is not None and same_state(snap.manifest, parent_manifest) and not allow_empty:
             raise NothingToCommitError(f"nothing to commit: the database is identical to {branch} ({head[:12]})")
         m = self.store.put(ObjectKind.MANIFEST, manifest_blob)
         commit = Commit((head,) if head else (), m.hash, message, author, datetime.now(timezone.utc), pg_major)
@@ -246,7 +276,8 @@ class Repository:
         head = self.head(branch) if base is HEAD else base
         parent = load_commit(self.store, head).manifest if head else None
         with connect(source_dsn) as conn:
-            return compute_status(conn, self.store, self.info.schema_name, head, parent)
+            return compute_status(conn, self.store, self.info.schema_name, head, parent,
+                                  chosen_keys=self.chosen_keys(head))
 
     def verify(self, ref: str) -> VerifyReport:
         return verify_commit(self.store, self.resolve(ref))

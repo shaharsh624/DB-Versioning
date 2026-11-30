@@ -51,21 +51,41 @@ def open_store(uri: str) -> ObjectStore:
 @dataclass
 class RemoteSide:
     name: str
-    store: ObjectStore
+    store: ObjectStore                 # the raw store until info() has checked encryption, then the right one
     meta: MetadataStore
     repo_name: str
+    encrypted: bool = False            # what THIS side expects (the remote entry, or clone --encrypted)
 
     def info(self, *, create_like: Repository | None = None) -> RepositoryInfo:
+        """The remote repository (created when pushing to an empty remote), after checking that its
+        encryption matches what this side expects, and with `store` decrypting when it must."""
         self.meta.migrate()
+        created = False
         try:
             info = self.meta.get_repository(self.repo_name)
         except RepositoryError:
             if create_like is None:
                 raise RepositoryError(f"remote {self.name!r} has no repository named {self.repo_name!r}") from None
             info = self.meta.create_repository(self.repo_name, _uri_of(self.store), create_like.info.schema_name)
+            created = True
         if create_like is not None and info.schema_name != create_like.info.schema_name:
             raise RepositoryError(f"remote {self.name!r} versions schema {info.schema_name!r}, this repository "
                                   f"versions {create_like.info.schema_name!r}; they are not the same repository")
+        if self.encrypted or info.encryption_check:
+            from pgv.storage.encrypted import EncryptedStore, key_check_value, load_master_key
+            if not self.encrypted:
+                raise RepositoryError(f"remote {self.name!r} is encrypted; add it with --encrypted (and its key)")
+            master = load_master_key()
+            check = key_check_value(master)
+            if info.encryption_check is None:
+                if not (created or not self.meta.commit_ids(info.id)):
+                    raise RepositoryError(f"remote {self.name!r} already holds unencrypted commits; "
+                                          f"it cannot become encrypted")
+                self.meta.set_encryption_check(info.id, check)
+            elif info.encryption_check != check:
+                raise RepositoryError(f"the encryption key does not match remote {self.name!r} (wrong key)")
+            if not isinstance(self.store, EncryptedStore):
+                self.store = EncryptedStore(self.store, master)
         return info
 
 
@@ -73,16 +93,24 @@ def _uri_of(store: ObjectStore) -> str:
     return getattr(store, "uri", None) or str(getattr(store, "root", "?"))
 
 
-def add_remote(repo: Repository, name: str, store_uri: str, metadata_dsn: str, remote_repo: str | None = None) -> None:
-    repo.meta.add_remote(repo.id, name, store_uri, metadata_dsn, remote_repo or repo.info.name)
+def add_remote(repo: Repository, name: str, store_uri: str, metadata_dsn: str, remote_repo: str | None = None,
+               *, encrypted: bool = False) -> None:
+    repo.meta.add_remote(repo.id, name, store_uri, metadata_dsn, remote_repo or repo.info.name, encrypted)
 
 
 def remote(repo: Repository, name: str) -> RemoteSide:
     found = repo.meta.remotes(repo.id).get(name)
     if found is None:
         raise RepositoryError(f"no remote named {name!r} (add one with `pgv remote add`)")
-    store_uri, dsn, remote_repo = found
-    return RemoteSide(name, open_store(store_uri), MetadataStore(dsn), remote_repo)
+    store_uri, dsn, remote_repo, encrypted = found
+    return RemoteSide(name, open_store(store_uri), MetadataStore(dsn), remote_repo, encrypted)
+
+
+def remote_store(repo: Repository, name: str) -> ObjectStore:
+    """The remote's store, decrypting if it is encrypted (a partial clone's lazy store reads from it)."""
+    r = remote(repo, name)
+    r.info()
+    return r.store
 
 
 # -- moving objects ------------------------------------------------------------------------
@@ -195,16 +223,19 @@ def fetch(repo: Repository, remote_name: str, *, partial: bool = False) -> Trans
 
 
 def clone(meta: MetadataStore, store: ObjectStore, name: str, store_uri: str, remote_store_uri: str,
-          remote_dsn: str, remote_repo: str, *, partial: bool = False, branch: str = "main") -> tuple[Repository, Transfer]:
+          remote_dsn: str, remote_repo: str, *, partial: bool = False, branch: str = "main",
+          encrypted: bool = False) -> tuple[Repository, Transfer]:
     """A new local repository `name` holding a copy of the remote one, with local branch `branch`
     at origin/`branch`.  The caller checks it out (worktrees.Workspace.checkout) to get a database.
     With `partial`, `store` must be a LazyObjectStore over the remote store."""
     meta.migrate()
-    r = RemoteSide("origin", open_store(remote_store_uri), MetadataStore(remote_dsn), remote_repo)
-    rinfo = r.info()
+    r = RemoteSide("origin", open_store(remote_store_uri), MetadataStore(remote_dsn), remote_repo, encrypted)
+    rinfo = r.info()                                   # checks the key before anything is created here
+    if hasattr(store, "remote"):                       # a partial clone reads missing chunks from the remote,
+        store.remote = r.store                         # decrypting them if it is encrypted
     info = meta.create_repository(name, store_uri, rinfo.schema_name)
     repo = Repository(meta, store, info)
-    add_remote(repo, "origin", remote_store_uri, remote_dsn, remote_repo)
+    add_remote(repo, "origin", remote_store_uri, remote_dsn, remote_repo, encrypted=encrypted)
     t = fetch(repo, "origin", partial=partial)
     head = repo.meta.remote_refs(repo.id).get(f"origin/{branch}")
     if head is None:

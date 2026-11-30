@@ -182,7 +182,7 @@ class Workspace:
         base.  The caller has checked there is no uncommitted work."""
         w, dsn = self.bound_dsn(branch)
         with connect(dsn) as conn:
-            result = reset_database(self.repo.store, commit, conn)
+            result = reset_database(self.repo.store, commit, conn, chosen_keys=self.repo.chosen_keys(w.base_commit))
         self.repo.meta.set_worktree_base(self.repo.id, branch, w.base_commit, commit)
         return result
 

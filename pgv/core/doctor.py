@@ -103,8 +103,9 @@ def doctor(repo: Repository, ws: Workspace | None, *, repair: bool = False, grac
 
     # -- objects of every reachable commit --------------------------------------------------------
     if check_objects:
+        checked: set = set()                      # each chunk is checked ONCE across the history (decision 53)
         for c in sorted(_walk(repo, report)):
-            r = verify_commit(repo.store, c)
+            r = verify_commit(repo.store, c, checked=checked)
             for problem in r.problems:
                 report.findings.append(Finding("damaged object", f"commit {c[:12]}: {problem}"))
     return report
@@ -114,7 +115,7 @@ def _walk(repo: Repository, report: DoctorReport) -> set[str]:
     """Reachable commits, like gc.reachable_commits, but a commit object that
     cannot be read is REPORTED (and its ancestors skipped) instead of stopping
     the whole check: doctor must survive the damage it is looking for."""
-    roots = set(repo.meta.branches(repo.id).values())
+    roots = set(repo.meta.branches(repo.id).values()) | set(repo.meta.remote_refs(repo.id).values())
     roots |= {w.base_commit for w in repo.meta.worktrees(repo.id).values() if w.base_commit}
     seen: set[str] = set()
     todo = sorted(roots)

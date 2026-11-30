@@ -55,6 +55,9 @@ app.add_typer(worktree_app, name="worktree")
 track_app = typer.Typer(help="Exact identity tracking (opt-in): follow key changes, tell re-inserts apart.",
                         no_args_is_help=True)
 app.add_typer(track_app, name="track")
+key_app = typer.Typer(help="Tables without a primary key: choose the UNIQUE constraint that identifies "
+                             "their rows.", no_args_is_help=True)
+app.add_typer(key_app, name="key")
 remote_app = typer.Typer(help="Remote repositories (an object store plus a metadata database).",
                          no_args_is_help=True)
 app.add_typer(remote_app, name="remote")
@@ -106,8 +109,7 @@ class Ctx:
         meta = MetadataStore(cfgmod.pick_dsn(meta_flag, cfgmod.ENV_META, self.cfg.metadata_dsn, "metadata database"))
         self.repo = Repository.open(meta, LocalObjectStore(self.cfg.store_path), self.cfg.name)
         if self.cfg.lazy_remote:                 # a partial clone: missing objects come from the remote
-            store_uri = self.repo.meta.remotes(self.repo.id)[self.cfg.lazy_remote][0]
-            self.repo.store = LazyObjectStore(self.repo.store, rm.open_store(store_uri))
+            self.repo.store = LazyObjectStore(self.repo.store, rm.remote_store(self.repo, self.cfg.lazy_remote))
         self._server_flag = server_flag
 
     @property
@@ -301,7 +303,8 @@ def diff_cmd(old: Optional[str] = typer.Argument(None, help="Commit or branch (d
             if base is None:
                 raise cfgmod.ConfigError("nothing to compare with: this branch has no commits yet (try `pgv status`)")
             parent = load_commit(ctx.repo.store, w.base_commit).manifest if w.base_commit else None
-            with connect(dsn) as conn, working_side(conn, ctx.repo.store, ctx.repo.info.schema_name, parent) as live:
+            with connect(dsn) as conn, working_side(conn, ctx.repo.store, ctx.repo.info.schema_name, parent,
+                                                    ctx.repo.chosen_keys(w.base_commit)) as live:
                 d = diff(commit_side(ctx.repo.store, base), live, **opts)
         for line in render_diff(d, rows=limit, stat=stat):
             typer.echo(line)
@@ -521,6 +524,35 @@ def worktree_remove(target: str = typer.Argument(..., help="Branch whose working
     _guard(run)
 
 
+# -- keys for tables without a primary key (decision 55) --------------------------------
+
+@key_app.command("set")
+def key_set(table: str = typer.Argument(...), constraint: str = typer.Argument(..., help="A UNIQUE constraint "
+                                                                                           "over NOT NULL columns."),
+            server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
+    """Identify the rows of a table without a primary key by one of its UNIQUE constraints."""
+    def run() -> None:
+        ctx = Ctx(meta, server)
+        _, dsn = ctx.workspace().bound_dsn(ctx.branch)
+        cols = ctx.repo.choose_key(dsn, table, constraint)
+        typer.echo(f"table {table} will be identified by {constraint} ({', '.join(cols)}) from the next commit. "
+                   f"If that constraint is later removed or changed, every commit and status will warn you")
+    _guard(run)
+
+
+@key_app.command("list")
+def key_list(meta: Optional[str] = MetaOpt) -> None:
+    """Show the keys chosen for tables without a primary key."""
+    def run() -> None:
+        ctx = Ctx(meta)
+        chosen = ctx.repo.meta.chosen_keys(ctx.repo.id)
+        for table, (constraint, cols) in chosen.items():
+            typer.echo(f"{table:30} {constraint} ({', '.join(cols)})")
+        if not chosen:
+            typer.echo("no keys chosen (every versioned table has a primary key)")
+    _guard(run)
+
+
 # -- remotes (decision 51) ---------------------------------------------------------------
 
 def _transfer(t) -> str:
@@ -535,12 +567,16 @@ def remote_add(name: str = typer.Argument(..., help="Remote name, e.g. origin.")
                                                                           "(no password: use PGPASSWORD/pgpass)."),
                remote_repo: Optional[str] = typer.Option(None, "--remote-repo", help="Repository name there "
                                                                                      "(default: this one's)."),
+               encrypted: bool = typer.Option(False, "--encrypted", help="Encrypt objects on this remote "
+                                              "(key from PGV_ENCRYPTION_KEY_FILE or PGV_ENCRYPTION_KEY)."),
                meta: Optional[str] = MetaOpt) -> None:
     """Record a remote."""
     def run() -> None:
         ctx = Ctx(meta)
-        rm.add_remote(ctx.repo, name, store_uri, remote_meta, remote_repo)
-        typer.echo(f"added remote {name!r}: {store_uri} + {mask_dsn(remote_meta)}")
+        rm.add_remote(ctx.repo, name, store_uri, remote_meta, remote_repo, encrypted=encrypted)
+        typer.echo(f"added remote {name!r}: {store_uri} + {mask_dsn(remote_meta)}"
+                   + ("; objects are encrypted there. Keep the key safe: without it the remote's data is lost"
+                      if encrypted else ""))
     _guard(run)
 
 
@@ -550,11 +586,23 @@ def remote_list(meta: Optional[str] = MetaOpt) -> None:
     def run() -> None:
         ctx = Ctx(meta)
         refs = ctx.repo.meta.remote_refs(ctx.repo.id)
-        for name, (uri, dsn, there) in ctx.repo.meta.remotes(ctx.repo.id).items():
-            typer.echo(f"{name:10} {uri}  {mask_dsn(dsn)}  repository {there!r}")
+        for name, (uri, dsn, there, enc) in ctx.repo.meta.remotes(ctx.repo.id).items():
+            typer.echo(f"{name:10} {uri}  {mask_dsn(dsn)}  repository {there!r}" + ("  (encrypted)" if enc else ""))
             for ref, commit in refs.items():
                 if ref.startswith(name + "/"):
                     typer.echo(f"  {ref:30} {_short(commit)}")
+    _guard(run)
+
+
+@remote_app.command("keygen")
+def remote_keygen(out: Path = typer.Argument(..., help="File to create (keep it OUTSIDE the repository).")) -> None:
+    """Make a new random encryption key file for encrypted remotes."""
+    def run() -> None:
+        from pgv.storage.encrypted import new_master_key
+        with open(out, "x", encoding="ascii") as f:      # never overwrites an existing key
+            f.write(new_master_key() + "\n")
+        typer.echo(f"wrote a new key to {out}. Back it up somewhere safe: losing it loses the encrypted remote's "
+                   f"data. Use it with PGV_ENCRYPTION_KEY_FILE={out}")
     _guard(run)
 
 
@@ -599,6 +647,8 @@ def clone(store_uri: str = typer.Argument(..., help="The remote's object store (
           remote_repo: str = typer.Option(..., "--remote-repo", help="Repository name there."),
           name: Optional[str] = typer.Option(None, "--name", help="Local repository name (default: the same)."),
           partial: bool = typer.Option(False, "--partial", help="Download chunks only when first needed."),
+          encrypted: bool = typer.Option(False, "--encrypted", help="The remote is encrypted (key from "
+                                                                     "PGV_ENCRYPTION_KEY_FILE / PGV_ENCRYPTION_KEY)."),
           server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt,
           store: str = typer.Option("store", "--store", help="Object-store folder (relative to .pgv/).")) -> None:
     """Copy a remote repository here and check out main into a new working database."""
@@ -614,7 +664,7 @@ def clone(store_uri: str = typer.Argument(..., help="The remote's object store (
         local = LocalObjectStore(cfg.store_path)
         st = LazyObjectStore(local, rm.open_store(store_uri)) if partial else local
         repo, t = rm.clone(MetadataStore(met), st, local_name, str(cfg.store_path), store_uri, remote_meta,
-                           remote_repo, partial=partial)
+                           remote_repo, partial=partial, encrypted=encrypted)
         w, _ = Workspace(repo, srv).checkout("main")
         cfg.schema = repo.info.schema_name
         cfgmod.save(cfg)

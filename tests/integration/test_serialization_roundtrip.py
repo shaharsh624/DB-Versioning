@@ -180,7 +180,6 @@ def test_null_and_empty_string_and_backslash_n_are_all_different(create_database
 @pytest.mark.parametrize("ddl, column", [
     ("doc tsvector", "doc"),
     ("v point", "v"),
-    ("v pair", "v"),
     ("v int GENERATED ALWAYS AS (id * 2) STORED", "v"),
 ])
 def test_unsupported_types_fail_clearly(create_database, ddl, column):

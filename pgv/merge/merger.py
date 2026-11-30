@@ -39,6 +39,7 @@ from pgv.errors import DataIntegrityError, ObjectNotFoundError, PgvError, Reposi
 from pgv.merge.scratch import build
 from pgv.merge.three_way import Remap, _Index, plan_merge
 from pgv.postgres.connection import connect, server_major
+from pgv.postgres.schema import chosen_keys_of
 from pgv.storage.object_store import ObjectKind
 
 
@@ -123,7 +124,8 @@ def _merge(ws, branch, source, author, message, prefer, no_ff, dry_run, limit, o
                 return MergeResult("dry run", None, base, plan.remaps, [], plan.changed_rows,
                                    note="no conflicts; nothing was published")
             pg_major = server_major(conn)
-            snap = snapshot(conn, repo.store, merged_schema.name, o.manifest, identity_hints=plan.new_records)
+            snap = snapshot(conn, repo.store, merged_schema.name, o.manifest, identity_hints=plan.new_records,
+                            chosen_keys=chosen_keys_of(merged_schema))
         _check_identities(plan, Side("merge", snap.manifest, snap.schema, repo.store))
         m = repo.store.put(ObjectKind.MANIFEST, encode_manifest(snap.manifest))
         msg = message or f"Merge {source} into {branch}"

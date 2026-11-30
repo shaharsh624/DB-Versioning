@@ -51,6 +51,8 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
     for name, labels in schema.enums.items():
         out.append(sql.SQL("CREATE TYPE {} AS ENUM ({})").format(
             sql.Identifier(ns, name), sql.SQL(", ").join(sql.Literal(lbl) for lbl in labels)))
+    # composite and range types (decision 56): after the enums, before everything that may use them
+    out += [sql.SQL(s) for o in ordered(schema.objects, "types") for s in o.create]
     if any(o.kind == "function" for o in schema.objects.values()):
         # like pg_dump: a function body may mention tables that are created later
         out.append(sql.SQL("SET LOCAL check_function_bodies = off"))
@@ -87,12 +89,11 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
                 col += sql.SQL(" NOT NULL")
             cols.append(col)
         out.append(sql.SQL("CREATE TABLE {} ({})").format(sql.Identifier(ns, table.name), sql.SQL(", ").join(cols)))
-    # views, materialized views (empty for now) and BEGIN ATOMIC functions, dependencies first
-    out += [sql.SQL(s) for o in ordered(schema.objects, "after tables") for s in o.create]
     return out
 
 
-def post_data(schema: Schema) -> list[sql.Composable]:
+def post_data(schema: Schema, *, objects: bool = True) -> list[sql.Composable]:
+    """`objects=False` (in-place reload): only the table keys, indexes, CHECKs and foreign keys."""
     ns = schema.name
     out: list[sql.Composable] = []
     for seq in schema.sequences.values():
@@ -120,12 +121,17 @@ def post_data(schema: Schema) -> list[sql.Composable]:
         for c in t.constraints:
             if c.kind == "f":
                 out.append(add(t.name, c.name, c.definition))
-    out += late_objects(schema)
+    if objects:
+        # 5. views, materialized views (empty for now) and BEGIN ATOMIC functions, dependencies first.
+        #    AFTER the keys: a view may rely on a primary key (SELECT id, name ... GROUP BY id is only
+        #    valid while id is the key).  Found by a 4f test; before, such a view failed to restore.
+        out += [sql.SQL(s) for o in ordered(schema.objects, "after tables") for s in o.create]
+        out += late_objects(schema)
     return out
 
 
 def late_objects(schema: Schema) -> list[sql.Composable]:
-    """After the data: 5. fill the materialized views (dependencies first); 6. their indexes,
+    """After the data: 6. fill the materialized views (dependencies first); 7. their indexes,
     row-level security, policies, triggers (they never fire on loaded rows) and comments."""
     out = [sql.SQL(s) for o in ordered(schema.objects, "after tables") for s in o.refresh]
     out += [sql.SQL(s) for o in ordered(schema.objects, "after data") for s in o.create]

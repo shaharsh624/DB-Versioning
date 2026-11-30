@@ -53,7 +53,7 @@ def test_commit_restore_and_verify_with_every_key_kind(db, store, create_databas
     r1 = take(db, store)
     kinds = {t: e.key_kind for t, e in r1.manifest.tables.items()}
     assert kinds == {"public.account": "uuid", "public.country": "hash", "public.price": "hash", "public.line": "int"}
-    assert b"pgv-manifest/2" in encode_manifest(r1.manifest)
+    assert b"pgv-manifest/3" in encode_manifest(r1.manifest)          # captures carry row digests (4f)
     c1 = publish(store, r1)
     target = create_database("pgv_keys_t")
     with connect(target) as c:
