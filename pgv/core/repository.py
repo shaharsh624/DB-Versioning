@@ -32,7 +32,7 @@ from uuid import UUID
 import psycopg
 
 from pgv.core import tracking
-from pgv.core.manifest import Commit, decode_commit, encode_commit, encode_manifest
+from pgv.core.manifest import Commit, decode_commit, encode_commit, encode_manifest, same_state
 from pgv.core.metadata import MetadataStore, RepositoryInfo, Worktree
 from pgv.core.restorer import RestoreResult, load_commit, restore
 from pgv.core.snapshotter import DEFAULT_MAX_CHUNK_BYTES, SnapshotResult, TableStats, snapshot
@@ -161,7 +161,7 @@ class Repository:
                                             max_chunk_bytes=max_chunk_bytes, progress=progress, timeout=timeout,
                                             parent_commit=head)
         manifest_blob = encode_manifest(snap.manifest)
-        if parent_manifest is not None and manifest_blob == encode_manifest(parent_manifest) and not allow_empty:
+        if parent_manifest is not None and same_state(snap.manifest, parent_manifest) and not allow_empty:
             raise NothingToCommitError(f"nothing to commit: the database is identical to {branch} ({head[:12]})")
         m = self.store.put(ObjectKind.MANIFEST, manifest_blob)
         commit = Commit((head,) if head else (), m.hash, message, author, datetime.now(timezone.utc), pg_major)

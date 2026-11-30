@@ -151,3 +151,14 @@ def test_tracking_objects_are_never_versioned_and_disable_removes_every_trace(se
         tracking.remove(c, "public")
     with connect(source) as c:
         assert c.execute(q).fetchone() == before
+
+
+def test_an_identical_row_deleted_and_reinserted_alone_is_still_a_new_record(setup):
+    # its key range holds exactly the same rows as before: only the tracking log knows the record
+    # is a new one, so the "reuse the chunk without opening it" shortcut must not apply (4f)
+    repo, source, c0 = setup
+    enable(repo, source, c0)
+    run(source, "DELETE FROM staff WHERE id = 7; INSERT INTO staff VALUES (7, 's7')")
+    r = repo.commit(source, "re-created", "t")
+    before, after = ids(repo, c0, "staff"), ids(repo, r.commit, "staff")
+    assert after[7] != before[7] and all(after[k] == before[k] for k in before if k != 7)

@@ -24,6 +24,8 @@ Steps
 """
 from __future__ import annotations
 
+import hashlib
+
 from dataclasses import dataclass, field
 
 import psycopg
@@ -137,6 +139,9 @@ def load_table(conn: psycopg.Connection, store: ObjectStore, schema: Schema, qna
             if chunk.rows != ref.rows:
                 raise DataIntegrityError(f"{qname}: chunk {ref.hash[:12]} holds {chunk.rows} rows, "
                                          f"manifest says {ref.rows}")
+            if ref.digest is not None and hashlib.sha256(chunk.data).hexdigest() != ref.digest:
+                raise DataIntegrityError(f"{qname}: chunk {ref.hash[:12]}'s rows do not match the digest the "
+                                         f"manifest records")
             if not _keys_in_bucket(spec, chunk.keys, ref.bucket):
                 raise DataIntegrityError(f"{qname}: chunk {ref.hash[:12]} holds keys outside its range "
                                          f"(bucket {ref.bucket})")

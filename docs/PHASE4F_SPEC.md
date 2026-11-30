@@ -104,3 +104,27 @@ This is useful but changes what a commit *means*, so I recommend it only if you 
 
 **Order:** F1, F2, F3, F4, F5 (then F6 if approved). Each part ends with its own tests, planted bugs and a
 review gate, as before.
+
+## As built
+
+**F1.** The cancel test now waits until PostgreSQL itself reports the capture as waiting on a lock held by
+another session, then cancels it. (It waits while reading the schema: some of PostgreSQL's definition
+functions open the table.) Five runs out of five pass, nothing depends on timing.
+
+**F2 (decision 53).**
+* A: manifest format 3 stores `[bucket, hash, rows, row digest]` per chunk, written only when every chunk has
+  a digest (hand-built or old manifests keep their format byte for byte). The capture reuses a parent chunk
+  without opening it when the rows hash the same, **except** for merge captures and for tables with
+  tracking-log entries, where the same rows can belong to different records (a test proves an identical row
+  deleted and re-inserted still gets a new identity). "Nothing to commit" compares states, not bytes, so the
+  first commit after upgrading pgv is still "nothing to commit". Restore and verify also check each chunk's
+  row digest. Measured in the test: a one-row change opens exactly one chunk.
+* B: `doctor` checks each chunk once across the whole history (tested: no chunk is read twice), plus the row
+  digest when present. It no longer recomputes whole-table fingerprints (that is reading everything again);
+  `pgv verify COMMIT` still does that full end-to-end check.
+* C: the in-place reload drops keys, UNIQUE/exclusion constraints, CHECKs and indexes, loads, and re-creates
+  them like a restore. If PostgreSQL refuses (a view relies on a primary key), it keeps them and takes the
+  slower path, same result (tested).
+* **Bug found and fixed (from 4c objects):** views were created before the tables' keys, so a view that relies
+  on a primary key (`SELECT id, name ... GROUP BY id`) could not be restored at all. Views, materialized views
+  and BEGIN ATOMIC functions are now created after the keys and constraints, before the data-dependent steps.
