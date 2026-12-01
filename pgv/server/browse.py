@@ -15,7 +15,7 @@ import heapq
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from pgv.core.ancestry import Ancestry
-from pgv.core.diff import DEFAULT_DIFF_ROW_LIMIT, Diff, commit_side, diff
+from pgv.core.diff import DEFAULT_DIFF_ROW_LIMIT, commit_side, diff, diff_to_json
 from pgv.core.manifest import decode_commit
 from pgv.core.restorer import load_commit
 from pgv.core.verify import verify_commit
@@ -26,34 +26,7 @@ from pgv.storage.object_store import ObjectKind, is_object_hash
 MAX_ROWS = 1000
 
 
-def _key(k) -> str:
-    return k.decode("utf-8", "replace").replace("\t", ", ") if isinstance(k, bytes) else str(k)
-
-
-def diff_json(d: Diff, view_data: bool) -> dict:
-    """A Diff as JSON; without `view_data`, rows appear by record identity only (decision 64)."""
-    def row(r):
-        out = {"record": str(r.uuid)}
-        if view_data:
-            out.update(key=_key(r.key), values=r.values)
-        return out
-
-    def change(c):
-        out = {"record": str(c.uuid), "columns": [col for col, _, _ in c.columns]}
-        if view_data:
-            out.update(old_key=_key(c.old_key), new_key=_key(c.new_key),
-                       values={col: {"old": o, "new": n} for col, o, n in c.columns})
-        return out
-    tables = {}
-    for name, t in d.tables.items():
-        tables[name] = {"added": [row(r) for r in t.added], "removed": [row(r) for r in t.removed],
-                        "changed": [change(c) for c in t.changed], "key_changed": [change(c) for c in t.key_changed],
-                        "counts": {"added": len(t.added), "removed": len(t.removed), "changed": len(t.changed),
-                                   "key_changed": len(t.key_changed)}}
-    return {"old": d.old, "new": d.new, "view_data": view_data,
-            "schema": [{"what": c.what, "name": c.name, "change": c.change, "detail": c.detail} for c in d.schema],
-            "tables": tables, "tables_added": d.tables_added, "tables_removed": d.tables_removed,
-            "sequences": {n: [None if s is None else s.last_value for s in pair] for n, pair in d.sequences.items()}}
+diff_json = diff_to_json
 
 
 def router(app) -> APIRouter:
@@ -135,6 +108,54 @@ def router(app) -> APIRouter:
                                         g.view_data)
             except DiffTooLargeError as exc:
                 out["diff_error"] = str(exc)
+        return out
+
+    @r.get("/merge-check")
+    def merge_check(repo: str, source: str, target: str, request: Request, who: User = Depends(user_required)):
+        """Would SOURCE merge cleanly into TARGET?  The real merge, dry run (with the scratch database when the
+        server has one, so constraint conflicts are found too); nothing is published.  For CI (decision 67)."""
+        g = require(who, repo, "read", request)
+        s, t = resolve(repo, source), resolve(repo, target)
+        anc = Ancestry(store)
+        out = {"source": s, "target": t, "kind": None, "conflicts": [], "changes": None,
+               "constraints_checked": bool(st.cfg.scratch_dsn)}
+        if anc.is_ancestor(s, t):
+            out["kind"] = "up to date"
+            return out
+        base = anc.merge_base(t, s)
+        if anc.is_ancestor(t, s):
+            out["kind"] = "fast-forward"
+        else:
+            from pgv.core.repository import Repository
+            from pgv.core.schema_merge import merge_schemas
+            from pgv.core.worktrees import Workspace
+            from pgv.merge.merger import merge_heads
+            from pgv.merge.three_way import plan_merge
+            rp = Repository(meta, store, meta.get_repository(repo))
+            if st.cfg.scratch_dsn:
+                found = merge_heads(rp, Workspace(rp, st.cfg.scratch_dsn), target, t, s, source_label=source,
+                                    author="pgv ci", dry_run=True).conflicts
+            else:
+                b, o, th = (commit_side(store, h) for h in (base, t, s))
+                merged, found = merge_schemas(b.schema, o.schema, th.schema)
+                if not found:
+                    found = plan_merge(b, o, th, merged).conflicts
+            out["kind"] = "conflicts" if found else "merge"
+            for c in found:
+                item = {"kind": getattr(c, "kind", None) or getattr(c, "what", None),
+                        "table": getattr(c, "table", None) or getattr(c, "name", None),
+                        "record": str(c.record) if getattr(c, "record", None) else None,
+                        "columns": list(getattr(c, "columns", ()) or ())}
+                if g.view_data:
+                    item["detail"] = str(c)
+                out["conflicts"].append(item)
+        try:
+            d = diff(commit_side(store, base), commit_side(store, s), limit=MAX_ROWS, stat=True)
+            out["changes"] = {"schema": len(d.schema), "tables": {n: {"added": len(x.added), "removed": len(x.removed),
+                                                                       "changed": len(x.changed)}
+                                                                   for n, x in d.tables.items()}}
+        except DiffTooLargeError:
+            out["changes"] = None
         return out
 
     @r.get("/verify/{ref}")
