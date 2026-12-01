@@ -151,7 +151,7 @@ Continue through the parts' gates (you review all parts together); push only `ph
 `main`; Playwright may download Chromium only; a question only you can answer gets the safest choice
 (refuses or changes nothing irreversible), recorded below as "decided overnight, please confirm".
 
-### Decided overnight, please confirm
+### Decided overnight (approved with Phase 5 on 2026-12-01)
 1. **Branch protection is opt-in** (5b): a repository admin protects a branch (`PUT /api/v1/repos/R/protection/B`);
    nothing is protected by default, so the first push to an empty repository works. Protecting `main` by default
    would be the stricter alternative.

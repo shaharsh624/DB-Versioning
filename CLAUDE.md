@@ -4,7 +4,9 @@ Read first, in this order: docs/context.md, docs/plan.md (the user's original de
 docs/decisions.md (decision log with status), docs/PHASE0_RESULTS.md (experiment results),
 docs/PHASE1_SPEC.md (built: commit/restore/verify + CLI), docs/PHASE2_SPEC.md (built: diff, branches,
 working databases), docs/PHASE3_SPEC.md (built: three-way merge), docs/PHASE4_SPEC.md (4a built: gc, doctor, capture
-controls), docs/PHASE4CDE_SPEC.md (built: keys, types, schema objects, identity tracking, remotes; S3 untested).
+controls), docs/PHASE4CDE_SPEC.md (built: keys, types, schema objects, identity tracking, remotes; S3 untested),
+docs/PHASE4F_SPEC.md (built: speed-ups, encrypted remotes, keyless tables, more objects), docs/PHASE5_SPEC.md
+(built: team server, web UI in web/, merge requests, conflict resolution, CI; docs/CLI_JSON.md).
 
 ## Rules (from the user; non-negotiable)
 * Work incrementally, phase by phase. Explain what/why before building; stop for approval at gates.
