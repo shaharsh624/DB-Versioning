@@ -630,6 +630,46 @@ def server_create_admin(config: Path = ConfigOpt,
     _guard(run)
 
 
+@app.command("ci-check")
+def ci_check(url: str = typer.Argument(..., help="The repository on a pgv server: https://host/api/v1/repos/NAME."),
+             source: str = typer.Option(..., "--source", help="Branch (or commit) to merge."),
+             target: str = typer.Option("main", "--target", help="Branch it would be merged into."),
+             summary: Optional[Path] = typer.Option(None, "--summary", help="Append a Markdown summary to this file "
+                                                    "(GitHub Actions: $GITHUB_STEP_SUMMARY).")) -> None:
+    """For CI: would SOURCE merge cleanly into TARGET on the server?  Exit 0 if yes, 3 on conflicts.
+    Token from PGV_TOKEN / PGV_TOKEN_FILE; needs read access (details of conflicts need view_data)."""
+    def run() -> None:
+        from urllib.parse import quote
+        from pgv.storage.http import _Api
+        r = _Api(url).call("GET", f"/merge-check?source={quote(source)}&target={quote(target)}").json()
+        if summary is not None:
+            lines = [f"### pgv: `{source}` into `{target}`", ""]
+            verdict = {"up to date": "already contained in the target", "fast-forward": "merges cleanly (fast-forward)",
+                       "merge": "merges cleanly", "conflicts": f"**{len(r['conflicts'])} conflict(s)**"}[r["kind"]]
+            lines.append(f"Result: {verdict}" + ("" if r["constraints_checked"] else
+                                                 " (constraints not checked: the server has no scratch database)"))
+            if r["changes"]:
+                lines += ["", "| table | added | changed | removed |", "|---|---|---|---|"]
+                lines += [f"| {t} | {c['added']} | {c['changed']} | {c['removed']} |" for t, c in r["changes"]["tables"].items()]
+                if r["changes"]["schema"]:
+                    lines += ["", f"{r['changes']['schema']} schema change(s)"]
+            if r["conflicts"]:
+                lines += ["", "| conflict | table | columns | record |", "|---|---|---|---|"]
+                lines += [f"| {c['kind']} | {c['table']} | {', '.join(c['columns'])} | {c['record'] or ''} |"
+                          for c in r["conflicts"]]
+            with open(summary, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        if state.json:
+            _json(r)
+        else:
+            typer.echo(f"{source} into {target}: {r['kind']}" + (f", {len(r['conflicts'])} conflict(s)" if r["conflicts"] else ""))
+            for c in r["conflicts"]:
+                typer.echo(f"  - {c.get('detail') or c['kind'] + ' in ' + str(c['table'])}")
+        if r["kind"] == "conflicts":
+            raise typer.Exit(EXIT_CONFLICTS)
+    _guard(run)
+
+
 # -- keys for tables without a primary key (decision 55) --------------------------------
 
 @key_app.command("set")

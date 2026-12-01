@@ -162,6 +162,8 @@ Continue through the parts' gates (you review all parts together); push only `ph
    and columns, because details and keys can be row data and the metadata database is not encrypted. Details
    are recomputed when someone with `view_data` asks (`GET .../conflicts`).
 4. **Readers may comment on merge requests; only writers (not the author) approve** (5d).
+5. **Exit codes keep their old numbers** (5f): 0 ok, 1 refused, 2 damaged data (as since Phase 1), plus **3 for
+   merge conflicts**. The design's "2 conflicts, 3 damaged" would have silently changed what existing scripts see.
 
 ## As built
 
@@ -237,3 +239,14 @@ non-conflicting changes); a "restore" was refused as unused after it had worked.
 (checked by SQL), 3 server scenarios (including: the server's resolved merge equals the local engine's), a
 browser scenario (resolve in the browser, preview, merge); 9 planted bugs (one first missed: the stale-preview
 check was hidden by conflicts; the test now changes a resolution after a CLEAN preview).
+
+**5f (decision 67).** `pgv --json COMMAND` (status, log, diff, merge, verify, commit, push, fetch): one JSON
+document on stdout, errors too; documented with the exit codes in `docs/CLI_JSON.md`. Merge conflicts now exit 3
+(`merge`, `merge --dry-run`). `pgv ci-check URL --source B --target main [--summary FILE]` asks the server's new
+read-only `merge-check` endpoint (the real merge as a dry run, with the scratch database when configured, nothing
+published; conflict details only with `view_data`) and writes a Markdown summary. The GitHub Action
+(`integrations/github-action/`) installs pgv and runs exactly that command with the token from the repository's
+secrets. Tests: every JSON document against its documented keys, exit codes 0/1/2/3, resolving through
+`--resolutions` from the JSON conflict records, the CI check (clean passes, clash fails, no details for a
+read-only CI user, nothing published); 7 planted bugs. Not run on GitHub's machines (needs your account and a
+reachable server).

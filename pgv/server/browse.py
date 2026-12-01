@@ -110,6 +110,54 @@ def router(app) -> APIRouter:
                 out["diff_error"] = str(exc)
         return out
 
+    @r.get("/merge-check")
+    def merge_check(repo: str, source: str, target: str, request: Request, who: User = Depends(user_required)):
+        """Would SOURCE merge cleanly into TARGET?  The real merge, dry run (with the scratch database when the
+        server has one, so constraint conflicts are found too); nothing is published.  For CI (decision 67)."""
+        g = require(who, repo, "read", request)
+        s, t = resolve(repo, source), resolve(repo, target)
+        anc = Ancestry(store)
+        out = {"source": s, "target": t, "kind": None, "conflicts": [], "changes": None,
+               "constraints_checked": bool(st.cfg.scratch_dsn)}
+        if anc.is_ancestor(s, t):
+            out["kind"] = "up to date"
+            return out
+        base = anc.merge_base(t, s)
+        if anc.is_ancestor(t, s):
+            out["kind"] = "fast-forward"
+        else:
+            from pgv.core.repository import Repository
+            from pgv.core.schema_merge import merge_schemas
+            from pgv.core.worktrees import Workspace
+            from pgv.merge.merger import merge_heads
+            from pgv.merge.three_way import plan_merge
+            rp = Repository(meta, store, meta.get_repository(repo))
+            if st.cfg.scratch_dsn:
+                found = merge_heads(rp, Workspace(rp, st.cfg.scratch_dsn), target, t, s, source_label=source,
+                                    author="pgv ci", dry_run=True).conflicts
+            else:
+                b, o, th = (commit_side(store, h) for h in (base, t, s))
+                merged, found = merge_schemas(b.schema, o.schema, th.schema)
+                if not found:
+                    found = plan_merge(b, o, th, merged).conflicts
+            out["kind"] = "conflicts" if found else "merge"
+            for c in found:
+                item = {"kind": getattr(c, "kind", None) or getattr(c, "what", None),
+                        "table": getattr(c, "table", None) or getattr(c, "name", None),
+                        "record": str(c.record) if getattr(c, "record", None) else None,
+                        "columns": list(getattr(c, "columns", ()) or ())}
+                if g.view_data:
+                    item["detail"] = str(c)
+                out["conflicts"].append(item)
+        try:
+            d = diff(commit_side(store, base), commit_side(store, s), limit=MAX_ROWS, stat=True)
+            out["changes"] = {"schema": len(d.schema), "tables": {n: {"added": len(x.added), "removed": len(x.removed),
+                                                                       "changed": len(x.changed)}
+                                                                   for n, x in d.tables.items()}}
+        except DiffTooLargeError:
+            out["changes"] = None
+        return out
+
     @r.get("/verify/{ref}")
     def verify(repo: str, ref: str, request: Request, who: User = Depends(user_required)):
         require(who, repo, "read", request)
