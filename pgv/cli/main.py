@@ -55,6 +55,8 @@ app.add_typer(worktree_app, name="worktree")
 track_app = typer.Typer(help="Exact identity tracking (opt-in): follow key changes, tell re-inserts apart.",
                         no_args_is_help=True)
 app.add_typer(track_app, name="track")
+server_app = typer.Typer(help="The team server (Phase 5).", no_args_is_help=True)
+app.add_typer(server_app, name="server")
 key_app = typer.Typer(help="Tables without a primary key: choose the UNIQUE constraint that identifies "
                              "their rows.", no_args_is_help=True)
 app.add_typer(key_app, name="key")
@@ -62,7 +64,9 @@ remote_app = typer.Typer(help="Remote repositories (an object store plus a metad
                          no_args_is_help=True)
 app.add_typer(remote_app, name="remote")
 
-EXIT_OK, EXIT_REFUSED, EXIT_DAMAGED = 0, 1, 2
+# Documented exit codes (decision 67; README of the CLI):
+#   0 ok   1 refused or failed   2 damaged stored data   3 merge conflicts (merge, merge --dry-run)
+EXIT_OK, EXIT_REFUSED, EXIT_DAMAGED, EXIT_CONFLICTS = 0, 1, 2, 3
 _DAMAGED = (ObjectNotFoundError, ObjectCorruptError, ChunkFormatError, ManifestFormatError, DataIntegrityError)
 T = TypeVar("T")
 SERVER_ENVS = (cfgmod.ENV_SERVER, cfgmod.ENV_SOURCE)
@@ -78,12 +82,30 @@ def _guard(fn: Callable[[], T]) -> T:
         return fn()
     except (PgvError, psycopg.Error) as exc:
         # psycopg messages never contain the password; they can name host and user.
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(exit_code_for(exc)) from None
+        code = exit_code_for(exc)
+        if state.json:
+            _json({"error": str(exc), "error_type": type(exc).__name__, "exit_code": code})
+        else:
+            typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code) from None
+
+
+def _json(obj) -> None:
+    """`pgv --json ...`: ONE JSON document on stdout (progress and notes go to stderr)."""
+    import json
+    typer.echo(json.dumps(obj, default=str, sort_keys=True))
+
+
+def _conflicts_json(conflicts) -> list[dict]:
+    return [{"kind": getattr(c, "kind", None) or getattr(c, "what", None),
+             "table": getattr(c, "table", None) or getattr(c, "name", None),
+             "record": str(c.record) if getattr(c, "record", None) else None,
+             "columns": list(getattr(c, "columns", ()) or ()), "message": str(c)} for c in conflicts]
 
 
 class _State:
     repo_dir: Path = Path(".")
+    json: bool = False
 
 
 state = _State()
@@ -91,8 +113,12 @@ state = _State()
 
 @app.callback()
 def _main(repo_dir: Path = typer.Option(Path("."), "--repo-dir", "-C",
-                                        help="Folder that holds .pgv/ (default: current folder).")) -> None:
+                                        help="Folder that holds .pgv/ (default: current folder)."),
+          json_output: bool = typer.Option(False, "--json", help="Machine-readable output: one JSON document on "
+                                                                  "stdout (status, log, diff, merge, verify, commit, "
+                                                                  "push, fetch); errors too.")) -> None:
     state.repo_dir = repo_dir
+    state.json = json_output
 
 
 ServerOpt = typer.Option(None, "--server", "--source", "-s",
@@ -122,7 +148,8 @@ class Ctx:
         if self.branch == "main" and not ws.worktrees():
             # A Phase 1 repository: register its database as the working database of main.
             ws.adopt("main", server)
-            typer.echo(f"note: registered {mask_dsn(server)} as the working database of branch main")
+            typer.echo(f"note: registered {mask_dsn(server)} as the working database of branch main",
+                       err=state.json)
         return ws
 
 
@@ -178,7 +205,11 @@ def commit(message: str = typer.Option(..., "--message", "-m", help="Commit mess
     def run() -> None:
         ctx = Ctx(meta, server)
         r = ctx.workspace().commit(ctx.branch, message, author or getpass.getuser(), allow_empty=allow_empty,
-                                   timeout=timeout, progress=None if quiet else _progress)
+                                   timeout=timeout, progress=None if quiet or state.json else _progress)
+        if state.json:
+            return _json({"commit": r.commit, "parent": r.parent, "branch": ctx.branch, "warnings": r.warnings,
+                          "objects_written": r.objects_written, "bytes_written": r.bytes_written,
+                          "tables": {t: s.__dict__ for t, s in r.tables.items()}})
         typer.echo(f"committed {_short(r.commit)} on {ctx.branch} (parent {_short(r.parent)})")
         for t, s in r.tables.items():
             typer.echo(f"  {t}: {s.rows} rows (+{s.inserted} ~{s.updated} -{s.deleted}), "
@@ -198,6 +229,13 @@ def status(server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> 
         w = ws.worktree(ctx.branch)
         s = ws.status(ctx.branch)
         head = ctx.repo.head(ctx.branch)
+        if state.json:
+            return _json({"branch": ctx.branch, "database": w.database, "base": w.base_commit, "head": head,
+                          "behind": head != w.base_commit, "clean": s.clean, "schema_changed": s.schema_changed,
+                          "tables_added": s.tables_added, "tables_removed": s.tables_removed,
+                          "tables": {t: {"inserted": x.inserted, "updated": x.updated, "deleted": x.deleted}
+                                     for t, x in s.tables.items()},
+                          "sequences_changed": s.sequences_changed, "warnings": s.warnings})
         typer.echo(f"on branch {ctx.branch} (database {w.database}), base {_short(w.base_commit)}")
         if head != w.base_commit:
             typer.echo(f"warning: branch {ctx.branch} is at {_short(head)}, ahead of this database; committing "
@@ -226,6 +264,9 @@ def log(ref: Optional[str] = typer.Argument(None, help="Branch or commit (defaul
     """List the history reachable from a branch or commit, newest first."""
     def run() -> None:
         ctx = Ctx(meta)
+        if state.json:
+            return _json([{"id": h, "parents": list(c.parents), "author": c.author, "time": c.time.isoformat(),
+                           "message": c.message, "pg_major": c.pg_major} for h, c in ctx.repo.log(ref or ctx.branch)])
         for h, c in ctx.repo.log(ref or ctx.branch):
             typer.echo(f"commit {h}")
             if len(c.parents) > 1:
@@ -259,6 +300,12 @@ def verify(ref: Optional[str] = typer.Argument(None, help="Branch or commit (def
     def run() -> None:
         ctx = Ctx(meta)
         report = ctx.repo.verify(ref or ctx.branch)
+        if state.json:
+            _json({"commit": report.commit, "ok": report.ok, "problems": report.problems,
+                   "chunks_checked": report.chunks_checked, "rows_checked": report.rows_checked})
+            if not report.ok:
+                raise typer.Exit(EXIT_DAMAGED)
+            return
         if report.ok:
             typer.echo(f"ok: {_short(report.commit)}: {report.chunks_checked} chunks, {report.rows_checked} rows checked")
             return
@@ -306,6 +353,9 @@ def diff_cmd(old: Optional[str] = typer.Argument(None, help="Commit or branch (d
             with connect(dsn) as conn, working_side(conn, ctx.repo.store, ctx.repo.info.schema_name, parent,
                                                     ctx.repo.chosen_keys(w.base_commit)) as live:
                 d = diff(commit_side(ctx.repo.store, base), live, **opts)
+        if state.json:
+            from pgv.core.diff import diff_to_json
+            return _json(diff_to_json(d, True))
         for line in render_diff(d, rows=limit, stat=stat):
             typer.echo(line)
     _guard(run)
@@ -400,30 +450,52 @@ def merge(source: str = typer.Argument(..., help="Branch or commit to merge into
           dry_run: bool = typer.Option(False, "--dry-run", help="Check everything, publish nothing."),
           max_rows: int = typer.Option(DEFAULT_DIFF_ROW_LIMIT, "--max-rows",
                                        help="Stop if more changed rows than this would be held in memory."),
+          resolutions: Optional[Path] = typer.Option(None, "--resolutions", help="A JSON file resolving conflicts one "
+                                                     "by one (see `pgv merge --help` and docs/PHASE5_SPEC.md 5e)."),
           server: Optional[str] = ServerOpt, meta: Optional[str] = MetaOpt) -> None:
     """Merge another branch into this folder's branch (three-way, by record identity)."""
     def run() -> None:
         if prefer not in (None, "ours", "theirs"):
             raise cfgmod.ConfigError("--prefer must be 'ours' or 'theirs'")
+        import json
+        from pgv.merge.three_way import resolutions_from_json
+        res = None
+        if resolutions is not None:
+            try:
+                res = resolutions_from_json(json.loads(resolutions.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as exc:
+                raise cfgmod.ConfigError(f"cannot read {resolutions} ({type(exc).__name__})") from None
         ctx = Ctx(meta, server)
         try:
             r = merge_into(ctx.workspace(), ctx.branch, source, author=author or getpass.getuser(), message=message,
-                           prefer=prefer, no_ff=no_ff, dry_run=dry_run, limit=max_rows)
+                           prefer=prefer, no_ff=no_ff, dry_run=dry_run, limit=max_rows, resolutions=res)
         except MergeConflictsError as exc:
+            if state.json:
+                _json({"kind": "conflicts", "published": False, "conflicts": _conflicts_json(exc.conflicts)})
+                raise typer.Exit(EXIT_CONFLICTS)
             typer.echo(f"merge stopped: {len(exc.conflicts)} conflict(s), nothing was published:", err=True)
             for c in exc.conflicts:
-                typer.echo(f"  - {c}", err=True)
-            if any(getattr(c, "kind", "") in ("modify/modify", "delete/modify") for c in exc.conflicts):
-                typer.echo("  row conflicts can be resolved with --prefer ours|theirs; constraint conflicts need a "
-                           "fix on one of the branches", err=True)
-            raise typer.Exit(EXIT_REFUSED)
+                rec = f" [record {c.record}]" if getattr(c, "record", None) else ""
+                typer.echo(f"  - {c}{rec}", err=True)
+            if any(getattr(c, "record", None) for c in exc.conflicts):
+                typer.echo("  row conflicts can be resolved all at once with --prefer ours|theirs, or one by one with "
+                           "--resolutions FILE (table + record above, and a choice); constraint conflicts need a fix on "
+                           "one of the branches", err=True)
+            raise typer.Exit(EXIT_CONFLICTS)
+        if state.json:
+            _json({"kind": r.kind, "commit": r.commit, "base": r.base, "published": r.kind in ("merge", "fast-forward"),
+                   "conflicts": _conflicts_json(r.conflicts), "worktree_updated": r.worktree_updated, "note": r.note,
+                   "remaps": [{"table": x.table, "theirs_key": x.theirs_key, "new_key": x.new_key} for x in r.remaps]})
+            if r.conflicts:
+                raise typer.Exit(EXIT_CONFLICTS)
+            return
         if r.kind == "dry run":
             typer.echo(f"dry run: {len(r.conflicts)} conflict(s), {len(r.remaps)} record(s) would be renumbered"
                        + (f"; {r.note}" if r.note else ""))
             for c in r.conflicts:
                 typer.echo(f"  - {c}")
             if r.conflicts:
-                raise typer.Exit(EXIT_REFUSED)
+                raise typer.Exit(EXIT_CONFLICTS)
             return
         if r.kind == "up to date":
             typer.echo(f"already up to date: {r.note}")
@@ -524,6 +596,80 @@ def worktree_remove(target: str = typer.Argument(..., help="Branch whose working
     _guard(run)
 
 
+# -- team server (Phase 5) ---------------------------------------------------------------
+
+ConfigOpt = typer.Option(..., "--config", help="The server's configuration file (server.toml).")
+
+
+@app.command()
+def serve(config: Path = ConfigOpt) -> None:
+    """Run the team server (needs pgv[server])."""
+    def run() -> None:
+        from pgv.server.app import serve as run_server
+        from pgv.server.config import load
+        cfg = load(config)
+        typer.echo(f"pgv server on {'https' if cfg.tls else 'http'}://{cfg.host}:{cfg.port}")
+        run_server(cfg)
+    _guard(run)
+
+
+@server_app.command("create-admin")
+def server_create_admin(config: Path = ConfigOpt,
+                        username: str = typer.Option(..., "--username")) -> None:
+    """Create the first server administrator (password from PGV_ADMIN_PASSWORD, or asked for)."""
+    def run() -> None:
+        import os
+        from pgv.server.accounts import Accounts
+        from pgv.server.config import load
+        cfg = load(config)
+        password = os.environ.get("PGV_ADMIN_PASSWORD") or getpass.getpass("password for the new administrator: ")
+        meta = MetadataStore(cfg.metadata_dsn)
+        meta.migrate()
+        Accounts(meta).create_user(username, password, is_admin=True)
+        typer.echo(f"created server administrator {username!r}")
+    _guard(run)
+
+
+@app.command("ci-check")
+def ci_check(url: str = typer.Argument(..., help="The repository on a pgv server: https://host/api/v1/repos/NAME."),
+             source: str = typer.Option(..., "--source", help="Branch (or commit) to merge."),
+             target: str = typer.Option("main", "--target", help="Branch it would be merged into."),
+             summary: Optional[Path] = typer.Option(None, "--summary", help="Append a Markdown summary to this file "
+                                                    "(GitHub Actions: $GITHUB_STEP_SUMMARY).")) -> None:
+    """For CI: would SOURCE merge cleanly into TARGET on the server?  Exit 0 if yes, 3 on conflicts.
+    Token from PGV_TOKEN / PGV_TOKEN_FILE; needs read access (details of conflicts need view_data)."""
+    def run() -> None:
+        from urllib.parse import quote
+        from pgv.storage.http import _Api
+        r = _Api(url).call("GET", f"/merge-check?source={quote(source)}&target={quote(target)}").json()
+        if summary is not None:
+            lines = [f"### pgv: `{source}` into `{target}`", ""]
+            verdict = {"up to date": "already contained in the target", "fast-forward": "merges cleanly (fast-forward)",
+                       "merge": "merges cleanly", "conflicts": f"**{len(r['conflicts'])} conflict(s)**"}[r["kind"]]
+            lines.append(f"Result: {verdict}" + ("" if r["constraints_checked"] else
+                                                 " (constraints not checked: the server has no scratch database)"))
+            if r["changes"]:
+                lines += ["", "| table | added | changed | removed |", "|---|---|---|---|"]
+                lines += [f"| {t} | {c['added']} | {c['changed']} | {c['removed']} |" for t, c in r["changes"]["tables"].items()]
+                if r["changes"]["schema"]:
+                    lines += ["", f"{r['changes']['schema']} schema change(s)"]
+            if r["conflicts"]:
+                lines += ["", "| conflict | table | columns | record |", "|---|---|---|---|"]
+                lines += [f"| {c['kind']} | {c['table']} | {', '.join(c['columns'])} | {c['record'] or ''} |"
+                          for c in r["conflicts"]]
+            with open(summary, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        if state.json:
+            _json(r)
+        else:
+            typer.echo(f"{source} into {target}: {r['kind']}" + (f", {len(r['conflicts'])} conflict(s)" if r["conflicts"] else ""))
+            for c in r["conflicts"]:
+                typer.echo(f"  - {c.get('detail') or c['kind'] + ' in ' + str(c['table'])}")
+        if r["kind"] == "conflicts":
+            raise typer.Exit(EXIT_CONFLICTS)
+    _guard(run)
+
+
 # -- keys for tables without a primary key (decision 55) --------------------------------
 
 @key_app.command("set")
@@ -562,9 +708,10 @@ def _transfer(t) -> str:
 
 @remote_app.command("add")
 def remote_add(name: str = typer.Argument(..., help="Remote name, e.g. origin."),
-               store_uri: str = typer.Argument(..., help="Object store: a folder, or s3://bucket/prefix."),
-               remote_meta: str = typer.Option(..., "--remote-meta", help="The remote's metadata database "
-                                                                          "(no password: use PGPASSWORD/pgpass)."),
+               store_uri: str = typer.Argument(..., help="A pgv server (https://host/api/v1/repos/NAME), a folder, "
+                                                         "or s3://bucket/prefix."),
+               remote_meta: Optional[str] = typer.Option(None, "--remote-meta", help="Folder/S3 remotes: their metadata "
+                                                         "database (no password: use PGPASSWORD/pgpass)."),
                remote_repo: Optional[str] = typer.Option(None, "--remote-repo", help="Repository name there "
                                                                                      "(default: this one's)."),
                encrypted: bool = typer.Option(False, "--encrypted", help="Encrypt objects on this remote "
@@ -574,7 +721,7 @@ def remote_add(name: str = typer.Argument(..., help="Remote name, e.g. origin.")
     def run() -> None:
         ctx = Ctx(meta)
         rm.add_remote(ctx.repo, name, store_uri, remote_meta, remote_repo, encrypted=encrypted)
-        typer.echo(f"added remote {name!r}: {store_uri} + {mask_dsn(remote_meta)}"
+        typer.echo(f"added remote {name!r}: {store_uri}" + (f" + {mask_dsn(remote_meta)}" if remote_meta else "")
                    + ("; objects are encrypted there. Keep the key safe: without it the remote's data is lost"
                       if encrypted else ""))
     _guard(run)
@@ -624,6 +771,8 @@ def push(branch: Optional[str] = typer.Argument(None, help="Branch to push (defa
         ctx = Ctx(meta)
         b = branch or ctx.branch
         t = rm.push(ctx.repo, to, b)
+        if state.json:
+            return _json({"branch": b, "remote": to, "commit": ctx.repo.head(b), **t.__dict__})
         typer.echo("; ".join(t.notes) if t.notes else f"pushed {b} to {to}: {_transfer(t)}")
     _guard(run)
 
@@ -634,6 +783,9 @@ def fetch(name: str = typer.Argument("origin", help="Remote name."), meta: Optio
     def run() -> None:
         ctx = Ctx(meta)
         t = rm.fetch(ctx.repo, name, partial=bool(ctx.cfg.lazy_remote))
+        if state.json:
+            return _json({"remote": name, **t.__dict__, "refs": {r: c for r, c in ctx.repo.meta.remote_refs(
+                ctx.repo.id).items() if r.startswith(name + "/")}})
         typer.echo(f"fetched from {name}: {_transfer(t)}")
         for ref, commit in ctx.repo.meta.remote_refs(ctx.repo.id).items():
             if ref.startswith(name + "/"):
@@ -642,9 +794,9 @@ def fetch(name: str = typer.Argument("origin", help="Remote name."), meta: Optio
 
 
 @app.command()
-def clone(store_uri: str = typer.Argument(..., help="The remote's object store (folder or s3://...)."),
-          remote_meta: str = typer.Option(..., "--remote-meta", help="The remote's metadata database."),
-          remote_repo: str = typer.Option(..., "--remote-repo", help="Repository name there."),
+def clone(store_uri: str = typer.Argument(..., help="A pgv server URL, or the remote's object store (folder, s3://)."),
+          remote_meta: Optional[str] = typer.Option(None, "--remote-meta", help="Folder/S3: its metadata database."),
+          remote_repo: Optional[str] = typer.Option(None, "--remote-repo", help="Folder/S3: repository name there."),
           name: Optional[str] = typer.Option(None, "--name", help="Local repository name (default: the same)."),
           partial: bool = typer.Option(False, "--partial", help="Download chunks only when first needed."),
           encrypted: bool = typer.Option(False, "--encrypted", help="The remote is encrypted (key from "
@@ -658,17 +810,24 @@ def clone(store_uri: str = typer.Argument(..., help="The remote's object store (
             raise cfgmod.ConfigError(f"{root / cfgmod.CONFIG_DIR} already holds a pgv configuration")
         srv = cfgmod.pick_dsn(server, SERVER_ENVS, None, "server")
         met = cfgmod.pick_dsn(meta, cfgmod.ENV_META, None, "metadata database")
-        local_name = name or remote_repo
+        from pgv.storage.http import is_http, split
+        if is_http(store_uri):
+            remote_repo_ = split(store_uri)[1]
+        elif not (remote_meta and remote_repo):
+            raise cfgmod.ConfigError("a folder or S3 remote needs --remote-meta and --remote-repo")
+        else:
+            remote_repo_ = remote_repo
+        local_name = name or remote_repo_
         cfg = cfgmod.Config(root, local_name, "?", store, None if cfgmod.has_password(srv) else srv,
                             None if cfgmod.has_password(met) else met, "main", "origin" if partial else None)
         local = LocalObjectStore(cfg.store_path)
-        st = LazyObjectStore(local, rm.open_store(store_uri)) if partial else local
-        repo, t = rm.clone(MetadataStore(met), st, local_name, str(cfg.store_path), store_uri, remote_meta,
-                           remote_repo, partial=partial, encrypted=encrypted)
+        st = LazyObjectStore(local, None) if partial else local          # clone() connects it to the remote
+        repo, t = rm.clone(MetadataStore(met), st, local_name, str(cfg.store_path), store_uri, remote_meta or "",
+                           remote_repo_, partial=partial, encrypted=encrypted)
         w, _ = Workspace(repo, srv).checkout("main")
         cfg.schema = repo.info.schema_name
         cfgmod.save(cfg)
-        typer.echo(f"cloned {remote_repo!r} as {local_name!r}: {_transfer(t)}")
+        typer.echo(f"cloned {remote_repo_!r} as {local_name!r}: {_transfer(t)}")
         typer.echo(f"branch main works in database {w.database!r}" + ("; chunks download on first use" if partial
                                                                        else ""))
     _guard(run)

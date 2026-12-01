@@ -5,7 +5,7 @@ from psycopg.conninfo import make_conninfo
 from typer.testing import CliRunner
 
 from pgv.cli import config as cfgmod
-from pgv.cli.main import EXIT_REFUSED, app
+from pgv.cli.main import EXIT_CONFLICTS, EXIT_REFUSED, app
 from pgv.core.worktrees import database_name_for
 from pgv.postgres.connection import connect
 
@@ -37,11 +37,11 @@ def test_merge_conflicts_dry_run_and_prefer_on_the_command_line(tmp_path, create
     pgv("commit", "-m", "m")
 
     r = pgv("merge", "f")
-    assert r.exit_code == EXIT_REFUSED
+    assert r.exit_code == EXIT_CONFLICTS                       # 3: conflicts (5f, docs/CLI_JSON.md)
     assert "1 conflict(s), nothing was published" in r.output and "modify/modify: public.t" in r.output
     assert "--prefer" in r.output
     r = pgv("merge", "f", "--dry-run")
-    assert r.exit_code == EXIT_REFUSED and "dry run: 1 conflict(s)" in r.output
+    assert r.exit_code == EXIT_CONFLICTS and "dry run: 1 conflict(s)" in r.output
     r = pgv("merge", "f", "--prefer", "sideways")
     assert r.exit_code == EXIT_REFUSED and "--prefer must be" in r.output
     r = pgv("merge", "f", "--prefer", "theirs", "-m", "take theirs")

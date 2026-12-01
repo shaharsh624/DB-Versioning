@@ -104,6 +104,37 @@ class Diff:
         return not (self.schema or self.tables or self.tables_added or self.tables_removed or self.sequences)
 
 
+def _key_text(k) -> str:
+    return k.decode("utf-8", "replace").replace("\t", ", ") if isinstance(k, bytes) else str(k)
+
+
+def diff_to_json(d: "Diff", view_data: bool = True) -> dict:
+    """A Diff as JSON (`pgv --json diff`, the server's API).  Without `view_data`, rows appear by record
+    identity and changed column names only: never a value or a key (decision 64)."""
+    def row(r):
+        out = {"record": str(r.uuid)}
+        if view_data:
+            out.update(key=_key_text(r.key), values=r.values)
+        return out
+
+    def change(c):
+        out = {"record": str(c.uuid), "columns": [col for col, _, _ in c.columns]}
+        if view_data:
+            out.update(old_key=_key_text(c.old_key), new_key=_key_text(c.new_key),
+                       values={col: {"old": o, "new": n} for col, o, n in c.columns})
+        return out
+    tables = {}
+    for name, t in d.tables.items():
+        tables[name] = {"added": [row(r) for r in t.added], "removed": [row(r) for r in t.removed],
+                        "changed": [change(c) for c in t.changed], "key_changed": [change(c) for c in t.key_changed],
+                        "counts": {"added": len(t.added), "removed": len(t.removed), "changed": len(t.changed),
+                                   "key_changed": len(t.key_changed)}}
+    return {"old": d.old, "new": d.new, "view_data": view_data,
+            "schema": [{"what": c.what, "name": c.name, "change": c.change, "detail": c.detail} for c in d.schema],
+            "tables": tables, "tables_added": d.tables_added, "tables_removed": d.tables_removed,
+            "sequences": {n: [None if s is None else s.last_value for s in pair] for n, pair in d.sequences.items()}}
+
+
 def commit_side(store: ObjectStore, commit_hash: str) -> Side:
     loaded = load_commit(store, commit_hash)
     return Side(commit_hash, loaded.manifest, loaded.schema, store)

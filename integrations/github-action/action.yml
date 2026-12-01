@@ -1,0 +1,44 @@
+name: "pgv merge check"
+description: >
+  Ask a pgv team server whether a database branch merges cleanly into another (the real merge, dry run;
+  nothing is published). Writes a summary to the job and fails on conflicts.
+inputs:
+  repository-url:
+    description: "The repository on the pgv server, e.g. https://pgv.example.com/api/v1/repos/shop"
+    required: true
+  source:
+    description: "Database branch to merge (e.g. the pull request's branch name)"
+    required: true
+  target:
+    description: "Database branch it would be merged into"
+    required: false
+    default: "main"
+  token:
+    description: "A pgv API token with read access (keep it in the repository's secrets)"
+    required: true
+  pgv-version:
+    description: "pip requirement for pgv (default: this action's own copy of pgv)"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install pgv
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.pgv-version }}" ]; then
+          python -m pip install "${{ inputs.pgv-version }}" httpx
+        else
+          python -m pip install "${{ github.action_path }}/../.." httpx
+        fi
+    - name: Check the merge
+      shell: bash
+      env:
+        PGV_TOKEN: ${{ inputs.token }}
+      run: >
+        pgv ci-check "${{ inputs.repository-url }}"
+        --source "${{ inputs.source }}" --target "${{ inputs.target }}"
+        --summary "$GITHUB_STEP_SUMMARY"

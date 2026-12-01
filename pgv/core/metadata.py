@@ -175,7 +175,125 @@ CREATE TABLE pgv_meta.chosen_keys (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6)    # MIGRATIONS[i] brings the database to version i + 1
+_V7 = r"""
+-- Phase 5a: the team server (decisions 59, 60). Secrets are never stored: passwords as Argon2id
+-- hashes, tokens and sessions as SHA-256 of a random secret. The audit log never holds row values.
+CREATE TABLE pgv_meta.users (
+    id            bigserial PRIMARY KEY,
+    username      text NOT NULL UNIQUE CHECK (username ~ '^[A-Za-z0-9_.-]{1,64}$'),
+    password_hash text NOT NULL,
+    is_admin      boolean NOT NULL DEFAULT false,
+    disabled      boolean NOT NULL DEFAULT false,
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE pgv_meta.tokens (
+    id           bigserial PRIMARY KEY,
+    user_id      bigint NOT NULL REFERENCES pgv_meta.users (id),
+    name         text NOT NULL CHECK (name <> ''),
+    secret_hash  text NOT NULL UNIQUE,
+    prefix       text NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz,
+    last_used_at timestamptz,
+    revoked      boolean NOT NULL DEFAULT false
+);
+CREATE TABLE pgv_meta.sessions (
+    secret_hash  text PRIMARY KEY,
+    user_id      bigint NOT NULL REFERENCES pgv_meta.users (id),
+    csrf         text NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL
+);
+CREATE TABLE pgv_meta.permissions (
+    user_id       bigint NOT NULL REFERENCES pgv_meta.users (id),
+    repository_id uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    role          text NOT NULL CHECK (role IN ('read', 'write', 'admin')),
+    view_data     boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (user_id, repository_id)
+);
+CREATE TABLE pgv_meta.audit (
+    id          bigserial PRIMARY KEY,
+    at          timestamptz NOT NULL DEFAULT now(),
+    user_id     bigint,
+    username    text,
+    action      text NOT NULL,
+    target      text,
+    outcome     text NOT NULL CHECK (outcome IN ('ok', 'denied', 'failed')),
+    remote_addr text
+);
+CREATE INDEX audit_login_failures ON pgv_meta.audit (username, at) WHERE action = 'login' AND outcome <> 'ok';
+CREATE TABLE pgv_meta.server_settings (
+    name  text PRIMARY KEY,
+    value text NOT NULL
+);
+"""
+
+_V8 = r"""
+-- Phase 5b/5d: branch protection on the team server (decision 65). Opt-in per branch.
+CREATE TABLE pgv_meta.branch_protection (
+    repository_id      uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    branch             text NOT NULL,
+    required_approvals int NOT NULL DEFAULT 0 CHECK (required_approvals BETWEEN 0 AND 10),
+    PRIMARY KEY (repository_id, branch)
+);
+"""
+
+_V9 = r"""
+-- Phase 5d: merge requests (decision 65). A preview stores only each conflict's kind, table, record
+-- identity and columns: never values or keys (they can be data); details are recomputed for readers
+-- allowed to see data.
+CREATE TABLE pgv_meta.merge_requests (
+    id              bigserial PRIMARY KEY,
+    repository_id   uuid NOT NULL REFERENCES pgv_meta.repositories (id),
+    source          text NOT NULL,
+    target          text NOT NULL,
+    title           text NOT NULL CHECK (title <> ''),
+    description     text NOT NULL DEFAULT '',
+    author_id       bigint NOT NULL REFERENCES pgv_meta.users (id),
+    state           text NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'merged', 'closed')),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    merged_commit   text,
+    preview_status  text CHECK (preview_status IN ('running', 'clean', 'conflicts', 'failed')),
+    preview_source  text,
+    preview_target  text,
+    preview_conflicts jsonb,
+    preview_error   text,
+    merge_status    text CHECK (merge_status IN ('running', 'failed')),
+    merge_error     text,
+    CHECK (source <> target)
+);
+CREATE TABLE pgv_meta.mr_approvals (
+    mr_id        bigint NOT NULL REFERENCES pgv_meta.merge_requests (id),
+    user_id      bigint NOT NULL REFERENCES pgv_meta.users (id),
+    source_head  text NOT NULL,                 -- an approval counts only for the head it was given on
+    at           timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (mr_id, user_id, source_head)
+);
+CREATE TABLE pgv_meta.mr_comments (
+    id      bigserial PRIMARY KEY,
+    mr_id   bigint NOT NULL REFERENCES pgv_meta.merge_requests (id),
+    user_id bigint NOT NULL REFERENCES pgv_meta.users (id),
+    body    text NOT NULL CHECK (body <> '' AND length(body) <= 20000),
+    at      timestamptz NOT NULL DEFAULT now()
+);
+"""
+
+_V10 = r"""
+-- Phase 5e: per-conflict resolutions on merge requests (decision 66). Edited values are row data:
+-- they are stored SEALED with the server's key (`sealed_values`), never readable in this database.
+CREATE TABLE pgv_meta.mr_resolutions (
+    mr_id         bigint NOT NULL REFERENCES pgv_meta.merge_requests (id),
+    table_name    text NOT NULL,
+    record        text NOT NULL,
+    choice        text NOT NULL CHECK (choice IN ('ours', 'theirs', 'edit', 'drop', 'restore')),
+    sealed_values text,
+    user_id       bigint NOT NULL REFERENCES pgv_meta.users (id),
+    at            timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (mr_id, table_name, record)
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10)    # MIGRATIONS[i] brings the database to version i + 1
 
 
 @dataclass(frozen=True)

@@ -93,9 +93,25 @@ def _uri_of(store: ObjectStore) -> str:
     return getattr(store, "uri", None) or str(getattr(store, "root", "?"))
 
 
-def add_remote(repo: Repository, name: str, store_uri: str, metadata_dsn: str, remote_repo: str | None = None,
+def add_remote(repo: Repository, name: str, store_uri: str, metadata_dsn: str | None, remote_repo: str | None = None,
                *, encrypted: bool = False) -> None:
+    from pgv.storage.http import is_http, split
+    if is_http(store_uri):                    # a pgv server: it holds the metadata itself (decision 62)
+        if encrypted:
+            raise RepositoryError("a pgv server encrypts its own store (decision 61); --encrypted is for folder/S3 "
+                                  "remotes")
+        metadata_dsn, remote_repo = "", split(store_uri)[1]
+    elif not metadata_dsn:
+        raise RepositoryError("a folder or S3 remote also needs its metadata database (--remote-meta)")
     repo.meta.add_remote(repo.id, name, store_uri, metadata_dsn, remote_repo or repo.info.name, encrypted)
+
+
+def _side(name: str, store_uri: str, dsn: str, remote_repo: str, encrypted: bool) -> RemoteSide:
+    from pgv.storage.http import is_http, open_http
+    if is_http(store_uri):
+        store, meta = open_http(store_uri)
+        return RemoteSide(name, store, meta, remote_repo, encrypted)
+    return RemoteSide(name, open_store(store_uri), MetadataStore(dsn), remote_repo, encrypted)
 
 
 def remote(repo: Repository, name: str) -> RemoteSide:
@@ -103,7 +119,7 @@ def remote(repo: Repository, name: str) -> RemoteSide:
     if found is None:
         raise RepositoryError(f"no remote named {name!r} (add one with `pgv remote add`)")
     store_uri, dsn, remote_repo, encrypted = found
-    return RemoteSide(name, open_store(store_uri), MetadataStore(dsn), remote_repo, encrypted)
+    return _side(name, store_uri, dsn, remote_repo, encrypted)
 
 
 def remote_store(repo: Repository, name: str) -> ObjectStore:
@@ -183,6 +199,15 @@ def _copy_commits(src: ObjectStore, dst: ObjectStore, commits: list[str], t: Tra
     return out
 
 
+def _objects_of(store: ObjectStore, commits: list[str]) -> list[str]:
+    out = []
+    for c in commits:
+        commit = decode_commit(store.get(c, ObjectKind.COMMIT))
+        manifest = decode_manifest(store.get(commit.manifest, ObjectKind.MANIFEST))
+        out += [c, commit.manifest, manifest.schema, *manifest.chunk_hashes()]
+    return out
+
+
 # -- push / fetch ------------------------------------------------------------------------------
 
 def push(repo: Repository, remote_name: str, branch: str, *, _before_move=None) -> Transfer:
@@ -201,6 +226,8 @@ def push(repo: Repository, remote_name: str, branch: str, *, _before_move=None) 
         raise RepositoryError(f"{remote_name}/{branch} has commits this branch does not have ({there[:12]}); "
                               f"fetch and merge them first. Nothing was pushed.")
     todo = _missing(repo.store, [head], r.meta.commit_ids(info.id))
+    if hasattr(r.store, "prime"):                                   # a server: ask once what it already has
+        r.store.prime(_objects_of(repo.store, todo))
     commits = _copy_commits(repo.store, r.store, todo, t)          # 1. objects
     r.meta.register_commits(info.id, commits)                       # 2. commit rows (no branch moves yet)
     if _before_move is not None:
@@ -229,7 +256,10 @@ def clone(meta: MetadataStore, store: ObjectStore, name: str, store_uri: str, re
     at origin/`branch`.  The caller checks it out (worktrees.Workspace.checkout) to get a database.
     With `partial`, `store` must be a LazyObjectStore over the remote store."""
     meta.migrate()
-    r = RemoteSide("origin", open_store(remote_store_uri), MetadataStore(remote_dsn), remote_repo, encrypted)
+    from pgv.storage.http import is_http, split
+    if is_http(remote_store_uri):
+        remote_repo = split(remote_store_uri)[1]
+    r = _side("origin", remote_store_uri, remote_dsn, remote_repo, encrypted)
     rinfo = r.info()                                   # checks the key before anything is created here
     if hasattr(store, "remote"):                       # a partial clone reads missing chunks from the remote,
         store.remote = r.store                         # decrypting them if it is encrypted
