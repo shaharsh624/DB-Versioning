@@ -7,6 +7,7 @@ proposal for each. Nothing here is built until you approve it. Decision numbers 
 
 * **S3 test run:** blocked on a reachable S3-compatible server (the MinIO image could not be pulled).
   No code is needed; the tests run as soon as `PGV_TEST_S3` and the endpoint are set. Not part of this plan.
+  *Done 2026-12-02 with SeaweedFS (MinIO was archived): see PHASE4CDE_SPEC.md, decision 51.*
 * **Retention of old history** (plan section 12, "retention and deletion policies"): really deleting old
   data from history means rewriting commits, which changes every later commit id and breaks every clone.
   That is a large, separate design (like `git filter-repo`). **Proposed: defer** (decision 57). Today,

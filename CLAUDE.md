@@ -15,6 +15,8 @@ docs/PHASE4F_SPEC.md (built: speed-ups, encrypted remotes, keyless tables, more 
   (a server where the user can CREATE DATABASE); see tests/conftest.py. On this Windows machine:
   `scripts/setup_test_postgres.ps1 -Docker` (container pgv-test, port 55432; tests log in as the ORDINARY role pgv_app, PGV_TEST_SUPERUSER_DSN only for setup; use 127.0.0.1, not
   localhost, which hangs with Docker Desktop), then `.venv\Scripts\python.exe -m pytest`.
+  S3 remote tests (skipped otherwise): `. .\scripts\setup_test_s3.ps1` in the same terminal (local SeaweedFS;
+  MinIO's free edition is archived).
 * Never guess identity: report ambiguity. Never publish an incomplete commit/merge. Never blind-replace
   integers: remap foreign keys via record identity. Never assume equal integer PKs on two branches are the same row.
 * Refuse what cannot be versioned, with a clear error. Do not leave TODOs while claiming completeness.
