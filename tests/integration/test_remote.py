@@ -48,7 +48,7 @@ def password_from_environment(monkeypatch):
     monkeypatch.setenv("PGPASSWORD", conninfo_to_dict(ADMIN_DSN).get("password") or os.environ.get("PGPASSWORD", ""))
 
 
-S3_BASE = os.environ.get("PGV_TEST_S3")      # e.g. s3://pgv-test (a bucket on MinIO); endpoint via AWS_ENDPOINT_URL
+S3_BASE = os.environ.get("PGV_TEST_S3")      # s3://pgv-test on SeaweedFS: . .\scripts\setup_test_s3.ps1
 
 
 @pytest.fixture(params=["folder", "s3"])
@@ -194,6 +194,79 @@ def test_a_damaged_object_on_the_remote_is_never_fetched(world):
         store._overwrite_raw(manifest, damaged)
     with pytest.raises(ObjectCorruptError):
         clone(world, "rb")
+
+
+def damage(store, hash: str, data: bytes) -> None:
+    if hasattr(store, "path_for"):
+        store.path_for(hash).write_bytes(data)
+    else:
+        store._overwrite_raw(hash, data)
+
+
+def test_every_store_keeps_the_object_store_contract(remote_uri):
+    """The rules each remote store must keep, checked directly on the store (folder and real S3 alike)."""
+    from pgv.errors import ObjectNotFoundError
+    from pgv.storage.object_store import ObjectKind, object_hash
+    store = rm.open_store(remote_uri)
+    h = store.put(ObjectKind.CHUNK, b"some rows").hash
+    assert store.exists(h) and store.get(h, ObjectKind.CHUNK) == b"some rows"
+    with pytest.raises(ObjectCorruptError, match="expected 'manifest'"):
+        store.get(h, ObjectKind.MANIFEST)                                 # the right name, the wrong kind
+    missing = object_hash(ObjectKind.CHUNK, b"never stored")
+    assert not store.exists(missing)
+    with pytest.raises(ObjectNotFoundError):
+        store.get(missing, ObjectKind.CHUNK)
+    # a neighbour at another prefix (another remote in the same bucket) sees none of it
+    neighbour = rm.open_store(remote_uri.rstrip("/") + "-neighbour")
+    assert not neighbour.exists(h) and list(neighbour.iter_objects()) == []
+    # damaged in place: never served, and a new put repairs it instead of trusting it
+    damage(store, h, zlib.compress(b"chunk\nsomething else", 1))
+    with pytest.raises(ObjectCorruptError):
+        store.get(h, ObjectKind.CHUNK)
+    assert store.put(ObjectKind.CHUNK, b"some rows").created
+    assert store.get(h, ObjectKind.CHUNK) == b"some rows"
+    # listing (what gc and doctor walk) finds exactly what is stored, and delete removes it
+    h2 = store.put(ObjectKind.SCHEMA, b"a schema").hash
+    assert {o[0] for o in store.iter_objects()} == {h, h2}
+    store.delete(h)
+    assert not store.exists(h) and {o[0] for o in store.iter_objects()} == {h2}
+    # raw named bytes (what an encrypted remote stores): returned exactly, missing ones reported as missing
+    name = "ab" * 32
+    store.put_raw(name, b"\x00sealed bytes\xff")
+    assert store.get_raw(name) == b"\x00sealed bytes\xff"
+    with pytest.raises(ObjectNotFoundError):
+        store.get_raw("cd" * 32)
+
+
+def test_an_encrypted_remote_round_trips_and_stores_no_row_text(world, monkeypatch):
+    from pgv.storage.encrypted import new_master_key
+    key = world["tmp"] / "remote.key"
+    key.write_text(new_master_key() + "\n")
+    monkeypatch.setenv("PGV_ENCRYPTION_KEY_FILE", str(key))
+    a, ws_a = world["a"], world["ws_a"]
+    run(ws_a.dsn(ws_a.worktree("main")), "UPDATE staff SET city = 'Trondheim-secret' WHERE id = 5")
+    ws_a.commit("main", "secret city", "alice")
+    uri = world["remote_store"].rstrip("/") + "-encrypted"
+    meta = no_password(world["create_database"]("pgv_remote_enc_meta"))
+    rm.add_remote(a, "secret", uri, meta, "shared", encrypted=True)
+    assert rm.push(a, "secret", "main").objects > 0
+    raw = rm.open_store(uri)
+    stored = [raw.get_raw(h) for h, _, _ in raw.iter_objects()]
+    assert stored and not any(b"Trondheim-secret" in s or b"Trondheim-secret" in _inflate(s) for s in stored)
+    b_store = LocalObjectStore(world["tmp"] / "rb")
+    b, _ = rm.clone(MetadataStore(world["create_database"]("pgv_rb_meta")), b_store, "rb",
+                    str(world["tmp"] / "rb"), uri, meta, "shared", encrypted=True)
+    ws_b = Workspace(b, ADMIN_DSN)
+    ws_b.checkout("main")
+    assert full_state(ws_b.dsn(ws_b.worktree("main"))) == full_state(ws_a.dsn(ws_a.worktree("main")))
+    assert b.verify("main").ok
+
+
+def _inflate(data: bytes) -> bytes:
+    try:
+        return zlib.decompress(data)
+    except zlib.error:
+        return b""
 
 
 def test_a_password_is_never_stored(world):

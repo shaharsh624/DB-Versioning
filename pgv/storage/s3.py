@@ -1,7 +1,7 @@
 """Object store in an S3-compatible bucket (Phase 4e, decision 51).  Optional: needs
 `pip install pgv[s3]` (boto3).
 
-URI: s3://BUCKET/PREFIX.  The endpoint (for MinIO or another S3-compatible server) and the
+URI: s3://BUCKET/PREFIX.  The endpoint (for SeaweedFS or another S3-compatible server) and the
 credentials come ONLY from the environment or the provider's own configuration files, never
 from pgv's records: AWS_ENDPOINT_URL (or PGV_S3_ENDPOINT), AWS_ACCESS_KEY_ID /
 AWS_SECRET_ACCESS_KEY, AWS_PROFILE, ~/.aws/config...
@@ -11,8 +11,10 @@ under PREFIX/objects/ab/cdef...  An S3 PUT is atomic (a reader sees no object or
 object) and durable when it returns, which is what the commit protocol needs.  Every get()
 re-checks the hash and the kind, exactly like the folder store.
 
-Honest limits: objects are not encrypted by pgv (plan section 12: add client-side encryption
-before pushing to a shared or cloud store); "touch" (the GC grace period) rewrites the object's
+Tested against SeaweedFS (scripts/setup_test_s3.ps1), not yet against Amazon S3 itself.
+
+Honest limits: this store does not encrypt; an encrypted remote (decision 54) wraps it and stores only
+sealed bytes through put_raw/get_raw; "touch" (the GC grace period) rewrites the object's
 metadata with a server-side copy, which costs one request per reused object.
 """
 from __future__ import annotations

@@ -925,6 +925,46 @@ MUTANTS = [
      'tests/integration/test_ci_check.py::test_a_clean_branch_passes_and_a_clashing_one_fails'),
 ]
 
+# The S3 store's tests need a real S3-compatible server (PGV_TEST_S3 + AWS_ENDPOINT_URL and keys; the
+# project uses a local SeaweedFS, decision 51).  Without one those tests SKIP, which would count as
+# "missed", so these mutants run only when the server is configured.
+S3_TEST = 'tests/integration/test_remote.py::'
+S3_MUTANTS = [
+    ('s3: no hash check on read', 'pgv/storage/s3.py',
+     'if object_hash_of_framed(obj) != hash:',
+     'if False:',
+     S3_TEST + 'test_a_damaged_object_on_the_remote_is_never_fetched[s3]'),
+    ('s3: a missing object is an error, not "absent"', 'pgv/storage/s3.py',
+     'return code in ("404", "NoSuchKey", "NotFound")',
+     'return False',
+     S3_TEST + 'test_push_and_clone_reproduce_every_commit_exactly[s3]'),
+    ('s3: kind not checked on read', 'pgv/storage/s3.py',
+     'if actual != kind.value:',
+     'if False:',
+     S3_TEST + 'test_every_store_keeps_the_object_store_contract[s3]'),
+    ('s3: prefix ignored (remotes in one bucket share objects)', 'pgv/storage/s3.py',
+     'return f"{self.prefix + \'/\' if self.prefix else \'\'}objects/{hash[:2]}/{hash[2:]}"',
+     'return f"objects/{hash[:2]}/{hash[2:]}"',
+     S3_TEST + 'test_every_store_keeps_the_object_store_contract[s3]'),
+    ('s3: listing finds no objects (gc and fetch blind)', 'pgv/storage/s3.py',
+     '                h = rest.replace("/", "")',
+     '                h = rest',
+     S3_TEST + 'test_every_store_keeps_the_object_store_contract[s3]'),
+    ('s3: raw (encrypted) writes silently dropped', 'pgv/storage/s3.py',
+     '    def put_raw(self, name: str, data: bytes) -> None:\n        self.client.put_object(',
+     '    def put_raw(self, name: str, data: bytes) -> None:\n        return\n        self.client.put_object(',
+     S3_TEST + 'test_an_encrypted_remote_round_trips_and_stores_no_row_text[s3]'),
+    ('s3: existing object trusted blindly', 'pgv/storage/s3.py',
+     '                self.get(h, kind)\n',
+     '',
+     S3_TEST + 'test_every_store_keeps_the_object_store_contract[s3]'),
+]
+import os  # noqa: E402
+if os.environ.get("PGV_TEST_S3"):
+    MUTANTS += S3_MUTANTS
+else:
+    print(f"skipping {len(S3_MUTANTS)} S3 mutant(s): no PGV_TEST_S3 server configured")
+
 
 if ARGS.only:
     MUTANTS = [m for m in MUTANTS if ARGS.only in m[0] or ARGS.only in m[1]]
