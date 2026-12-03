@@ -32,8 +32,8 @@ behaviour today, but it limits who can use pgv); **UX** = works but confusing; *
 | # | Kind | Found by | What happened | Size of a fix |
 |---|---|---|---|---|
 | T1 | good | Claude | `pgv init` refused Pagila in 2.2 s, created nothing (no config, no metadata rows), and listed every reason. | - |
-| T2 | **bug** (PostgreSQL 18) | Claude | Every column (472) refused: "column options (ALTER COLUMN ... SET (...)) are not supported". PostgreSQL 18 itself now stores an internal `pg_attver=<n>` entry in every column's options (it protects composite values from being read with a mismatched layout; 18.6/18.7). It is not a user setting and cannot be set by DDL. Other tools had to learn to ignore it too. pgv must ignore the `pg_attver` key and still refuse real options. | Small |
-| T3 | **bug** (PostgreSQL 18) | Claude | 456 "constraint type 'n' is not supported". PostgreSQL 18 stores NOT NULL as real, named constraints (type `n`) in pg_constraint. pgv already captures NOT NULL from the column itself; it must accept these (and decide what to do with their names and with NOT VALID / NO INHERIT forms, which are new too). | Medium |
+| T2 | **bug** (PostgreSQL 18) | Claude | Every column (472) refused: "column options (ALTER COLUMN ... SET (...)) are not supported". PostgreSQL 18 itself now stores an internal `pg_attver=<n>` entry in every column's options (it protects composite values from being read with a mismatched layout; 18.6/18.7). It is not a user setting and cannot be set by DDL. Other tools had to learn to ignore it too. pgv must ignore the `pg_attver` key and still refuse real options. **Fixed 2026-12-03** (user chose to fix T2/T3 first; decision 69, branch `pg18-compat`). | Small |
+| T3 | **bug** (PostgreSQL 18) | Claude | 456 "constraint type 'n' is not supported". PostgreSQL 18 stores NOT NULL as real, named constraints (type `n`) in pg_constraint. pgv already captures NOT NULL from the column itself; it must accept these (and decide what to do with their names and with NOT VALID / NO INHERIT forms, which are new too). **Fixed 2026-12-03** (decision 69): default-named ones are accepted (pgv computes PostgreSQL's default name, including its shortening past 63 bytes, checked against PostgreSQL 18 itself); custom-named (also after a rename), NOT VALID and NO INHERIT ones are refused with a message that says how to fix it (user's choice: refuse). | Medium |
 | T4 | gap | Claude | Extensions: pgvector is installed in schema `public`, and pgv refuses any schema that holds an extension, then lists all 241 of the extension's objects one by one (functions, types, operators, aggregates). A real feature would record "needs extension vector" and recreate it on restore, and accept extension types (`vector(20)` in `film_embedding`) as column types. | Large |
 | T5 | gap | Claude | Partitioned table `payment` (range by month) and its partitions: refused ("partitioned tables are not supported", 165 lines). Partitioning is common in real systems. | Large |
 | T6 | gap | Claude | Generated column `film.length_hours` (a VIRTUAL one, new in PostgreSQL 18) refused. pgv would need to skip their data and recreate the expression. | Medium |
@@ -50,5 +50,6 @@ behaviour today, but it limits who can use pgv); **UX** = works but confusing; *
 
 ## Where the trial stands
 
-Blocked at `init`: until T2 and T3 are fixed, no realistic PostgreSQL 18 database can be versioned at all,
-and Pagila additionally needs T4-T7 (or a reduced Pagila without them) to get further.
+* 2026-12-03, after T2/T3: `pgv init` on Pagila now reports 420 problems (was 1,348), all of them T4-T7:
+  ~250 lines for the pgvector extension's objects, ~165 for `payment`'s partitions, 1 each for the generated
+  column and `tsvector`. Still blocked at `init` until T4-T7 are built or a reduced Pagila leaves them out.
