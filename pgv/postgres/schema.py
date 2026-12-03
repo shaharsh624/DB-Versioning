@@ -607,7 +607,10 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
                t.typname, t.typtype::text, t.typnamespace, (t.typcategory = 'A'),
                et.typname, et.typtype::text, et.typnamespace,
                a.attcollation <> t.typcollation, a.attstorage <> t.typstorage, a.attcompression <> '',
-               a.attoptions IS NOT NULL, a.attacl IS NOT NULL, col_description(a.attrelid, a.attnum) IS NOT NULL
+               -- PostgreSQL 18 stores an internal "pg_attver=<n>" entry in every column's options (it
+               -- cannot be set by DDL and is not the user's): only the user's own options count
+               EXISTS (SELECT 1 FROM unnest(a.attoptions) o WHERE o NOT LIKE 'pg\\_attver=%%'),
+               a.attacl IS NOT NULL, col_description(a.attrelid, a.attnum) IS NOT NULL
         FROM pg_attribute a
         JOIN pg_type t ON t.oid = a.atttypid
         LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
@@ -672,14 +675,48 @@ def _primary_key(conn, oid: int) -> tuple[str, ...] | None:
     return tuple(names)
 
 
+def default_not_null_name(table: str, column: str) -> str:
+    """The name PostgreSQL 18 gives `column NOT NULL` (ChooseConstraintName + makeObjectName): table_column_not_null,
+    shortening the LONGER of table and column one character at a time until it fits in 63 bytes (whole UTF-8
+    characters only).  (If that name is already taken PostgreSQL appends a number; pgv then refuses, see below.)"""
+    label, room = "not_null", 63 - len("_not_null") - 1
+    t, c = table.encode(), column.encode()
+    tn, cn = len(t), len(c)
+    while tn + cn > room:
+        if tn > cn:
+            tn -= 1
+        else:
+            cn -= 1
+
+    def clip(b: bytes, n: int) -> str:
+        return b[:n].decode("utf-8", "ignore")          # drop a split multi-byte character, like pg_mbcliplen
+    return f"{clip(t, tn)}_{clip(c, cn)}_{label}"
+
+
 def _capture_constraints(conn, oid: int, table: str, ns: int, problems: list[str]) -> list[Constraint]:
     out: list[Constraint] = []
-    for name, kind, definition, validated, ref_ns, ref_table in conn.execute("""
+    for name, kind, definition, validated, ref_ns, ref_table, column, no_inherit in conn.execute("""
             SELECT con.conname, con.contype::text, pg_get_constraintdef(con.oid), con.convalidated,
-                   rc.relnamespace, rc.relname
+                   rc.relnamespace, rc.relname,
+                   (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = con.conrelid AND a.attnum = con.conkey[1]),
+                   con.connoinherit
             FROM pg_constraint con LEFT JOIN pg_class rc ON rc.oid = con.confrelid
             WHERE con.conrelid = %s ORDER BY con.conname""", (oid,)):
         where = f"table {table}: constraint {name}"
+        if kind == "n":
+            # PostgreSQL 18 stores NOT NULL as a named constraint.  pgv records NOT NULL on the column and
+            # recreates it with "column ... NOT NULL", which makes PostgreSQL create this constraint again,
+            # so it is accepted when the restore gives back exactly the same thing (decision 69).
+            if not validated:
+                problems.append(f"{where}: NOT VALID constraints are not supported (validate it first)")
+            elif no_inherit:
+                problems.append(f"{where}: NOT NULL ... NO INHERIT is not supported")
+            elif name != default_not_null_name(table, column):
+                problems.append(f"{where}: a NOT NULL constraint with its own name is not supported (pgv would "
+                                f"recreate it as {default_not_null_name(table, column)!r}; this also happens after "
+                                f"a table or column rename). Rename it: ALTER TABLE {table} RENAME CONSTRAINT "
+                                f"{name} TO {default_not_null_name(table, column)}")
+            continue
         if kind not in CONSTRAINT_KINDS:
             problems.append(f"{where}: constraint type {kind!r} is not supported")
             continue
