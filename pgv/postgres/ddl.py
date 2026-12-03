@@ -28,10 +28,22 @@ from __future__ import annotations
 
 from psycopg import sql
 
+from pgv.errors import UnsupportedSchemaError
 from pgv.postgres.objects import ordered
-from pgv.postgres.schema import Schema, Sequence
+from pgv.postgres.schema import GeneratedColumn, Schema, Sequence
 
 _KIND_ORDER = {"p": 0, "u": 1, "x": 2}        # keys first; CHECK and FK are emitted separately
+
+
+def require_server_features(conn, schema: Schema) -> None:
+    """Refuse, before anything is created, a schema the target server cannot build (decision 70:
+    VIRTUAL generated columns exist only on PostgreSQL 18+)."""
+    major = int(conn.execute("SHOW server_version_num").fetchone()[0]) // 10000
+    virtual = sorted(f"{t.name}.{g.name}" for t in schema.tables.values() for g in t.generated if g.kind == "virtual")
+    if virtual and major < 18:
+        raise UnsupportedSchemaError(schema.name, [
+            f"column {c}: a VIRTUAL generated column needs PostgreSQL 18 or later (this server is {major})"
+            for c in virtual])
 
 
 def _sequence_options(s: Sequence, *, with_type: bool) -> sql.Composed:
@@ -74,7 +86,14 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
     identity_seq = {s.owned_by: s for s in schema.sequences.values() if s.identity and s.owned_by}
     for table in schema.tables.values():
         cols = []
-        for c in table.columns:
+        for c in table.column_order():
+            if isinstance(c, GeneratedColumn):     # decision 70: recreated from its formula, at its position
+                col = sql.SQL("{} ").format(sql.Identifier(c.name)) + sql.SQL(c.type) + sql.SQL(
+                    " GENERATED ALWAYS AS (") + sql.SQL(c.expression) + sql.SQL(") ") + sql.SQL(c.kind.upper())
+                if c.not_null:
+                    col += sql.SQL(" NOT NULL")
+                cols.append(col)
+                continue
             col = sql.SQL("{} ").format(sql.Identifier(c.name)) + sql.SQL(c.type)
             if c.identity:
                 seq = identity_seq.get((table.name, c.name))

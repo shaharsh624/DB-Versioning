@@ -40,7 +40,7 @@ from pgv.core import tracking
 from pgv.core.restorer import load_table, verify_loaded, load_commit
 from pgv.errors import RepositoryError
 from pgv.postgres.connection import ensure_pinned
-from pgv.postgres.ddl import post_data, pre_data
+from pgv.postgres.ddl import post_data, pre_data, require_server_features
 from pgv.postgres.objects import ordered
 from pgv.postgres.schema import capture_schema, chosen_keys_of, encode_schema, pin_search_path
 from pgv.storage.object_store import ObjectStore
@@ -85,6 +85,7 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
         with conn.transaction():
             conn.execute("SELECT set_config('lock_timeout', %s, true)", (lock_timeout,))
             tracking.suspend(conn)                  # pgv's own writes are not changes to track
+            require_server_features(conn, schema)   # before anything is dropped
             pin_search_path(conn, ns)
             known = {**(chosen_keys or {}), **chosen_keys_of(schema)}      # keys chosen for key-less tables
             current = capture_schema(conn, ns, chosen_keys=known).schema   # refuses unsupported objects

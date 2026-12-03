@@ -21,11 +21,11 @@ a schema conflict too.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pgv.postgres.objects import KINDS
-from pgv.postgres.schema import Column, Schema, Table
+from pgv.postgres.schema import Column, GeneratedColumn, Schema, Table
 
 T = TypeVar("T")
 _ABSENT: Any = None
@@ -47,6 +47,8 @@ def _describe(v: object) -> str:
     if isinstance(v, Column):
         return f"{v.type}{' NOT NULL' if v.not_null else ''}{f' DEFAULT {v.default}' if v.default else ''}" \
                f"{f' IDENTITY {v.identity}' if v.identity else ''}"
+    if isinstance(v, GeneratedColumn):
+        return f"{v.type} GENERATED ALWAYS AS ({v.expression}) {v.kind.upper()}{' NOT NULL' if v.not_null else ''}"
     for attr in ("definition", "labels"):
         if hasattr(v, attr):
             return str(getattr(v, attr))
@@ -91,15 +93,26 @@ def _merge_table(b: Table, o: Table, t: Table, conflicts: list[SchemaConflict]) 
                         {c.name: c for c in t.constraints}, "constraint", f"{name}.", conflicts)
     idx = _merge_keyed({i.name: i for i in b.indexes}, {i.name: i for i in o.indexes},
                        {i.name: i for i in t.indexes}, "index", f"{name}.", conflicts)
+    # generated columns (decision 70): compared WITHOUT their position, which shifts whenever the other side
+    # adds or drops a column; the merged position comes from the column order below
+    def gen(tb: Table) -> dict[str, GeneratedColumn]:
+        return {g.name: replace(g, position=0) for g in tb.generated}
+    gens = _merge_keyed(gen(b), gen(o), gen(t), "generated column", f"{name}.", conflicts)
     if len(conflicts) > before:
         return None
-    order = [c.name for c in o.columns if c.name in cols] + \
-            [c.name for c in t.columns if c.name in cols and c.name not in {x.name for x in o.columns}]
+    if set(cols) & set(gens):
+        conflicts.append(SchemaConflict("column", name, f"{sorted(set(cols) & set(gens))} became a generated "
+                                                        f"column on one side and stayed a data column on the other"))
+        return None
+    merged = {**cols, **gens}
+    ours_order = [c.name for c in o.column_order()]
+    order = [n for n in ours_order if n in merged] + \
+            [c.name for c in t.column_order() if c.name in merged and c.name not in set(ours_order)]
     if not set(pk) <= set(cols):
         conflicts.append(SchemaConflict("primary key", name, f"the merged table lacks a column of its key {pk!r}"))
         return None
-    return Table(name, tuple(cols[c] for c in order), pk, tuple(cons[k] for k in sorted(cons)),
-                 tuple(idx[k] for k in sorted(idx)), source)
+    return Table(name, (), pk, tuple(cons[k] for k in sorted(cons)), tuple(idx[k] for k in sorted(idx)),
+                 source).with_column_order([merged[n] for n in order])
 
 
 def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | None, list[SchemaConflict]]:

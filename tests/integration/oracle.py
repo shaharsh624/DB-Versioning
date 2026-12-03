@@ -40,7 +40,7 @@ def schema_fingerprint(dsn: str, schema: str = "public") -> dict[str, list]:
             "columns": q("""SELECT table_name, ordinal_position, column_name, data_type, udt_name,
                                    character_maximum_length, numeric_precision, numeric_scale, is_nullable,
                                    column_default, is_identity, identity_generation, identity_start,
-                                   identity_increment
+                                   identity_increment, is_generated, generation_expression
                             FROM information_schema.columns WHERE table_schema = %(s)s ORDER BY 1, 2"""),
             "constraints": q("""SELECT conrelid::regclass::text, conname, contype, pg_get_constraintdef(oid),
                                        condeferrable, condeferred

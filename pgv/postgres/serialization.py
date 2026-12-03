@@ -33,6 +33,9 @@ SUPPORTED_BASE_TYPES = frozenset({
     "date", "time", "timetz", "timestamp", "timestamptz", "interval",
     # Phase 4c (decision 48), each checked by an exact round-trip test:
     "inet", "cidr", "macaddr", "macaddr8", "bit", "varbit", "xml", "money",
+    # Pagila trial T7 (decision 70): full-text search values print in one canonical form
+    # (lexemes sorted and merged, positions and weights listed), independent of any setting.
+    "tsvector", "tsquery",
 })
 
 # PostgreSQL's built-in range and multirange types: their text form is built from the
