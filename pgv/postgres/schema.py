@@ -68,6 +68,22 @@ class Column:
 
 
 @dataclass(frozen=True)
+class GeneratedColumn:
+    """`name type GENERATED ALWAYS AS (expression) STORED|VIRTUAL` (decision 70).  Its values are computed
+    by PostgreSQL from the other columns, so pgv saves the formula and never the values: generated columns
+    are NOT in Table.columns (the data columns every snapshot, restore, key, merge and diff works with)."""
+    name: str
+    type: str
+    expression: str               # pg_get_expr() text, without the outer parentheses
+    kind: str                     # "stored" | "virtual" (PostgreSQL 18+)
+    position: int                 # 0-based place among ALL the table's columns, so the column order survives
+    not_null: bool = False
+
+
+GENERATED_KINDS = {"s": "stored", "v": "virtual"}
+
+
+@dataclass(frozen=True)
 class Constraint:
     name: str
     kind: str                     # p u x c f
@@ -90,10 +106,29 @@ class Table:
     # Decision 55: a table WITHOUT a primary key, identified by the UNIQUE constraint (over NOT NULL
     # columns) that the user chose with `pgv key set`; then `pk` holds that constraint's columns.
     key_source: str | None = None
+    generated: tuple[GeneratedColumn, ...] = ()     # decision 70: by position; never part of the data
 
     def __post_init__(self) -> None:
         if isinstance(self.pk, str):
             object.__setattr__(self, "pk", (self.pk,))
+
+    def column_order(self) -> list[Column | GeneratedColumn]:
+        """Every column, data and generated, in table order (generated ones at their positions)."""
+        total = len(self.columns) + len(self.generated)
+        slots: list[Column | GeneratedColumn | None] = [None] * total
+        for g in self.generated:
+            if not 0 <= g.position < total or slots[g.position] is not None:
+                raise ValueError(f"table {self.name}: generated column {g.name} has an impossible position")
+            slots[g.position] = g
+        data = iter(self.columns)
+        return [s if s is not None else next(data) for s in slots]
+
+    def with_column_order(self, columns: list[Column | GeneratedColumn]) -> "Table":
+        """This table with `columns` (data and generated, in the order wanted) as its columns."""
+        data = tuple(c for c in columns if isinstance(c, Column))
+        gens = tuple(GeneratedColumn(c.name, c.type, c.expression, c.kind, i, c.not_null)
+                     for i, c in enumerate(columns) if isinstance(c, GeneratedColumn))
+        return Table(self.name, data, self.pk, self.constraints, self.indexes, self.key_source, gens)
 
     @property
     def key_kind(self) -> str:
@@ -182,7 +217,10 @@ def encode_schema(s: Schema) -> bytes:
                                        for c in t.constraints],
                        "indexes": [{"name": i.name, "definition": i.definition} for i in t.indexes],
                        # only when used, so every other table keeps its exact bytes
-                       **({"key_source": t.key_source} if t.key_source is not None else {})}
+                       **({"key_source": t.key_source} if t.key_source is not None else {}),
+                       **({"generated": [{"name": g.name, "type": g.type, "expression": g.expression,
+                                          "kind": g.kind, "position": g.position, "not_null": g.not_null}
+                                         for g in t.generated]} if t.generated else {})}
                    for n, t in s.tables.items()},
     })
 
@@ -233,6 +271,15 @@ def decode_schema(blob: bytes) -> Schema:
     tables: dict[str, Table] = {}
     for n, t in require_fields(d["tables"], set(d["tables"]), "tables").items():
         key_source = _opt_str(t.pop("key_source", None), "key source") if isinstance(t, dict) else None
+        gens = []
+        for g in req_list(t.pop("generated", []) if isinstance(t, dict) else [], f"table {n} generated columns"):
+            require_fields(g, {"name", "type", "expression", "kind", "position", "not_null"}, f"generated column of {n}")
+            if g["kind"] not in GENERATED_KINDS.values():
+                raise ManifestFormatError(f"generated column kind {g['kind']!r} is not one of "
+                                          f"{list(GENERATED_KINDS.values())}")
+            gens.append(GeneratedColumn(req_str(g["name"], "column name"), req_str(g["type"], "column type"),
+                                        req_str(g["expression"], "generation expression"), g["kind"],
+                                        req_int(g["position"], "position"), req_bool(g["not_null"], "not_null")))
         require_fields(t, {"pk", "columns", "constraints", "indexes"}, f"table {n}")
         cols = []
         for c in req_list(t["columns"], f"table {n} columns"):
@@ -260,7 +307,14 @@ def decode_schema(blob: bytes) -> Schema:
             raise ManifestFormatError(f"table {n}: primary key {pk!r} is not made of its columns")
         if key_source == "":                 # it may name a constraint removed since (decision 55): kept as is
             raise ManifestFormatError(f"table {n}: empty key source")
-        tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx), key_source)
+        tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx), key_source, tuple(gens))
+        names = [c.name for c in cols] + [g.name for g in gens]
+        if len(set(names)) != len(names):
+            raise ManifestFormatError(f"table {n}: a column name appears twice")
+        try:
+            tables[n].column_order()
+        except ValueError as exc:
+            raise ManifestFormatError(str(exc)) from None
     return Schema(req_str(d["name"], "schema name"), enums, seqs, tables, domains, objects)
 
 
@@ -529,7 +583,8 @@ def _capture_tables(conn, ns: int, schema: str, enums: dict[str, tuple[str, ...]
     rels = conn.execute("SELECT oid, relname FROM pg_class WHERE relnamespace = %s AND relkind = 'r' "
                         "ORDER BY relname", (ns,)).fetchall()
     for oid, name in rels:
-        cols = _capture_columns(conn, oid, name, ns, enums, problems, warnings)
+        gens: list[GeneratedColumn] = []
+        cols = _capture_columns(conn, oid, name, ns, enums, problems, warnings, gens)
         pk = _primary_key(conn, oid)
         source = None
         if pk is None:
@@ -542,8 +597,9 @@ def _capture_tables(conn, ns: int, schema: str, enums: dict[str, tuple[str, ...]
                             f"carry over to the new key)")
         cons = _capture_constraints(conn, oid, name, ns, problems)
         idx = _capture_indexes(conn, oid, name, problems, warnings)
-        if cols is not None and pk is not None:
-            tables[name] = Table(name, tuple(cols), pk, tuple(cons), tuple(idx), source)
+        keys_ok = _generated_in_keys(conn, oid, name, gens, pk, source, problems)
+        if cols is not None and pk is not None and keys_ok:
+            tables[name] = Table(name, tuple(cols), pk, tuple(cons), tuple(idx), source, tuple(gens))
     return tables
 
 
@@ -600,7 +656,9 @@ def _chosen_key(conn, oid: int, schema: str, table: str, choice: tuple[str, tupl
     return tuple(cols), cname
 
 
-def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warnings) -> list[Column] | None:
+def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warnings,
+                     generated_out: list[GeneratedColumn] | None = None) -> list[Column] | None:
+    """The data columns; generated ones (decision 70) go to `generated_out`, with their positions."""
     rows = conn.execute("""
         SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity::text,
                a.attgenerated::text, pg_get_expr(d.adbin, d.adrelid),
@@ -619,11 +677,11 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
     cols: list[Column] = []
     ok = True
     pg_catalog = conn.execute("SELECT 'pg_catalog'::regnamespace::oid").fetchone()[0]
-    for (col, type_sql, not_null, identity, generated, default, tname, tkind, tns, is_array,
-         ename, ekind, ens, collation, storage, compression, options, acl, comment) in rows:
+    for position, (col, type_sql, not_null, identity, generated, default, tname, tkind, tns, is_array,
+                   ename, ekind, ens, collation, storage, compression, options, acl, comment) in enumerate(rows):
         where = f"column {table}.{col}"
-        if generated:
-            problems.append(f"{where}: generated columns are not supported")
+        if generated and generated not in GENERATED_KINDS:
+            problems.append(f"{where}: generated column kind {generated!r} is not supported")
             ok = False
         name, kind, nsp = (ename, ekind, ens) if is_array else (tname, tkind, tns)
         if kind == "e":
@@ -653,9 +711,36 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
             ok = False
         if acl:
             warnings.append(f"{where}: column GRANTs are not preserved")
+        if generated in GENERATED_KINDS:
+            if generated_out is not None:          # the formula, never the values (decision 70)
+                generated_out.append(GeneratedColumn(col, type_sql, default, GENERATED_KINDS[generated], position,
+                                                     bool(not_null)))
+            continue
         cols.append(Column(col, type_sql, bool(not_null), None if identity else default,
                            IDENTITY_KINDS.get(identity) if identity else None))
     return cols if ok else None
+
+
+def _generated_in_keys(conn, oid: int, table: str, gens: list[GeneratedColumn], pk: tuple[str, ...] | None,
+                       source: str | None, problems: list[str]) -> bool:
+    """Generated columns' values are not saved, so they cannot identify rows or link tables (decision 70)."""
+    names = {g.name for g in gens}
+    ok = True
+    if pk and names & set(pk):
+        what = f"its chosen key {source}" if source else "its primary key"
+        problems.append(f"table {table}: {what} uses generated column(s) {sorted(names & set(pk))}, whose values "
+                        f"pgv does not save")
+        ok = False
+    for con, other in conn.execute("""
+            SELECT con.conname, con.conrelid::regclass::text FROM pg_constraint con
+            JOIN pg_attribute a ON a.attnum = ANY (CASE WHEN con.conrelid = %(t)s THEN con.conkey ELSE con.confkey END)
+                               AND a.attrelid = %(t)s
+            WHERE con.contype = 'f' AND (con.conrelid = %(t)s OR con.confrelid = %(t)s) AND a.attgenerated <> ''
+            GROUP BY 1, 2 ORDER BY 1""", {"t": oid}):
+        problems.append(f"table {table}: foreign key {con} (on {other}) uses a generated column, whose values pgv "
+                        f"does not save")
+        ok = False
+    return ok
 
 
 def _primary_key(conn, oid: int) -> tuple[str, ...] | None:

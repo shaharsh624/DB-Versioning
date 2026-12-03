@@ -999,6 +999,60 @@ PG18_MUTANTS = [
      'return b[:n].decode("utf-8", "ignore")',
      'return b[:n].decode("utf-8", "replace")',
      PG18_TEST + 'test_pgv_computes_the_default_name_exactly_as_postgresql_does'),
+    ('t6: a VIRTUAL generated column restored as STORED', 'pgv/postgres/ddl.py',
+     'sql.SQL(") ") + sql.SQL(c.kind.upper())',
+     'sql.SQL(") ") + sql.SQL("STORED")',
+     'tests/integration/test_generated.py::test_generated_columns_commit_restore_and_verify_formula_order_and_values'),
+]
+
+# Tsvector and generated columns (Pagila trial T6, T7; decision 70): caught on any server.
+GEN_TEST = 'tests/integration/test_generated.py::'
+MUTANTS += [
+    ('t7: tsvector not a supported type', 'pgv/postgres/serialization.py',
+     '    "tsvector", "tsquery",\n',
+     '    "tsquery",\n',
+     'tests/integration/test_text_search.py::test_tsvector_and_tsquery_values_round_trip_exactly'),
+    ('t6: generated columns saved as data columns', 'pgv/postgres/schema.py',
+     '                                                     bool(not_null)))\n            continue\n',
+     '                                                     bool(not_null)))\n',
+     GEN_TEST + 'test_generated_columns_commit_restore_and_verify_formula_order_and_values'),
+    ('t6: generated columns recreated at the end, not at their position', 'pgv/postgres/ddl.py',
+     '        for c in table.column_order():',
+     '        for c in (*table.columns, *table.generated):',
+     GEN_TEST + 'test_generated_columns_commit_restore_and_verify_formula_order_and_values'),
+    ('t6: NOT NULL of a generated column lost', 'pgv/postgres/ddl.py',
+     '                if c.not_null:\n                    col += sql.SQL(" NOT NULL")\n                cols.append(col)\n'
+     '                continue',
+     '                cols.append(col)\n                continue',
+     GEN_TEST + 'test_generated_columns_commit_restore_and_verify_formula_order_and_values'),
+    ('t6: a primary key on a generated column accepted', 'pgv/postgres/schema.py',
+     '    if pk and names & set(pk):',
+     '    if False:',
+     GEN_TEST + 'test_keys_and_foreign_keys_on_generated_columns_are_refused'),
+    ('t6: a foreign key on a generated column accepted', 'pgv/postgres/schema.py',
+     "AND a.attgenerated <> ''",
+     "AND false",
+     GEN_TEST + 'test_keys_and_foreign_keys_on_generated_columns_are_refused'),
+    ('t6: every schema gets a "generated" field (old commits change hash)', 'pgv/postgres/schema.py',
+     'for g in t.generated]} if t.generated else {})}',
+     'for g in t.generated]} if True else {})}',
+     GEN_TEST + 'test_a_schema_without_generated_columns_keeps_its_exact_bytes'),
+    ('t6: merge compares generated columns with their shifting positions', 'pgv/core/schema_merge.py',
+     'return {g.name: replace(g, position=0) for g in tb.generated}',
+     'return {g.name: g for g in tb.generated}',
+     GEN_TEST + 'test_data_and_generated_column_changes_on_two_branches_merge'),
+    ('t6: schema diff ignores generated columns', 'pgv/core/schema_diff.py',
+     '    _keyed({g.name: g for g in a.generated}, {g.name: g for g in b.generated}, "generated column", f"{t}.", out,\n'
+     '           _generated_detail)\n',
+     '',
+     GEN_TEST + 'test_schema_diff_reports_formula_changes_and_new_generated_columns'),
+]
+# Only a server OLDER than 18 can show this refusal.
+OLD_SERVER_MUTANTS = [
+    ('t6: a VIRTUAL column not refused on an older server', 'pgv/postgres/ddl.py',
+     '    if virtual and major < 18:',
+     '    if False:',
+     GEN_TEST + 'test_a_virtual_column_is_refused_before_anything_is_created_on_an_older_server'),
 ]
 
 
@@ -1011,9 +1065,12 @@ def _server_major() -> int:
         return 0
 
 
-if _server_major() >= 18:
+_MAJOR = _server_major()
+if _MAJOR >= 18:
     MUTANTS += PG18_MUTANTS
+    print(f"skipping {len(OLD_SERVER_MUTANTS)} mutant(s) that need a server older than PostgreSQL 18")
 else:
+    MUTANTS += OLD_SERVER_MUTANTS
     print(f"skipping {len(PG18_MUTANTS)} PostgreSQL 18 mutant(s): PGV_TEST_DSN is not a PostgreSQL 18+ server")
 
 

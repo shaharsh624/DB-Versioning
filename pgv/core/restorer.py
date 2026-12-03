@@ -35,7 +35,7 @@ from pgv.core.chunks import LineDigest, bucket_range, decode_chunk
 from pgv.core.manifest import Commit, Manifest, decode_commit, decode_manifest
 from pgv.errors import DataIntegrityError, ManifestFormatError, RestoreTargetNotEmptyError
 from pgv.postgres.connection import ensure_pinned, server_major
-from pgv.postgres.ddl import post_data, pre_data
+from pgv.postgres.ddl import post_data, pre_data, require_server_features
 from pgv.postgres.schema import Schema, capture_schema, chosen_keys_of, decode_schema, encode_schema, pin_search_path
 from pgv.storage.object_store import ObjectKind, ObjectStore
 
@@ -110,6 +110,7 @@ def restore(store: ObjectStore, commit_hash: str, conn: psycopg.Connection) -> R
     try:
         with conn.transaction():
             assert_empty(conn)
+            require_server_features(conn, schema)
             pin_search_path(conn, schema.name)
             for stmt in pre_data(schema):
                 conn.execute(stmt)

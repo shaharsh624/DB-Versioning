@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 from pgv.postgres.objects import KINDS
-from pgv.postgres.schema import Column, Schema, Sequence, Table
+from pgv.postgres.schema import Column, GeneratedColumn, Schema, Sequence, Table
 
 RENAME_NOTE = ("renames cannot be detected from two snapshots: a renamed table or column "
                "appears as removed + added")
@@ -58,11 +58,18 @@ def _col_detail(a: Column, b: Column) -> str:
     return "; ".join(_field_changes(a, b))
 
 
+def _generated_detail(a: GeneratedColumn, b: GeneratedColumn) -> str:
+    return "; ".join(_field_changes(a, b, skip=("name", "position")))     # a move shows as a column-order change
+
+
 def _table_changes(a: Table, b: Table, out: list[SchemaChange]) -> None:
     t = a.name
     _keyed({c.name: c for c in a.columns}, {c.name: c for c in b.columns}, "column", f"{t}.", out, _col_detail)
-    common_a = [c.name for c in a.columns if c.name in {x.name for x in b.columns}]
-    common_b = [c.name for c in b.columns if c.name in {x.name for x in a.columns}]
+    _keyed({g.name: g for g in a.generated}, {g.name: g for g in b.generated}, "generated column", f"{t}.", out,
+           _generated_detail)
+    names_a, names_b = [c.name for c in a.column_order()], [c.name for c in b.column_order()]
+    common_a = [n for n in names_a if n in set(names_b)]
+    common_b = [n for n in names_b if n in set(names_a)]
     if common_a != common_b:
         out.append(SchemaChange("column order", t, "changed", f"{common_a} -> {common_b}"))
     if a.pk != b.pk:
