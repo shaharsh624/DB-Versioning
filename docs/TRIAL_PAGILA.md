@@ -1,0 +1,54 @@
+# Trial: pgv on a realistic database (Pagila)
+
+A team trial (the user and Claude both testing) of pgv on a database we did not design. Rule for this
+trial (user, 2026-12-03): **collect findings, fix nothing yet; the user decides what gets fixed.**
+
+## Setup (anyone can repeat it)
+
+* **Database:** Pagila (DVD rental sample, PostgreSQL licence), github.com/devrimgunduz/pagila, master
+  as of 2026-12-03. Files in `D:\DEV\Web Development\Downloads\pagila`.
+* **Server:** Pagila now needs PostgreSQL 18 (a virtual generated column) and the pgvector extension, so it
+  runs in its own container, `pgv-trial` (image `pgvector/pgvector:pg18`, PostgreSQL 18.7) on
+  127.0.0.1:55433. The normal test container (`pgv-test`, PostgreSQL 16) is untouched.
+* **Fresh copy:** `.\scripts\trial\reset_pagila.ps1` (or `-Name pagila2` for a second copy). Superuser `pgv`
+  only installs pgvector; the tables belong to the ordinary role `pgv_app`, which is also what pgv uses.
+* **Size:** 71 tables (21 real ones + 1 partitioned `payment` with monthly partitions), 7 views,
+  1 materialized view, 36 MB; largest tables: rental 51,805 rows, payment ~ 50,000, film_actor 5,462.
+
+Connection used by pgv (password only in the environment, never in pgv's files):
+
+```powershell
+$env:PGPASSWORD = "pgv_app"
+$env:PGV_SERVER_DSN = "postgresql://pgv_app@127.0.0.1:55433/pagila"
+$env:PGV_META_DSN = "postgresql://pgv_app@127.0.0.1:55433/pagila_meta"
+pgv init --name pagila
+```
+
+## Findings
+
+Kinds: **bug** = pgv is wrong; **gap** = pgv refuses something real databases use (refusing is correct
+behaviour today, but it limits who can use pgv); **UX** = works but confusing; **good** = worked as intended.
+
+| # | Kind | Found by | What happened | Size of a fix |
+|---|---|---|---|---|
+| T1 | good | Claude | `pgv init` refused Pagila in 2.2 s, created nothing (no config, no metadata rows), and listed every reason. | - |
+| T2 | **bug** (PostgreSQL 18) | Claude | Every column (472) refused: "column options (ALTER COLUMN ... SET (...)) are not supported". PostgreSQL 18 itself now stores an internal `pg_attver=<n>` entry in every column's options (it protects composite values from being read with a mismatched layout; 18.6/18.7). It is not a user setting and cannot be set by DDL. Other tools had to learn to ignore it too. pgv must ignore the `pg_attver` key and still refuse real options. | Small |
+| T3 | **bug** (PostgreSQL 18) | Claude | 456 "constraint type 'n' is not supported". PostgreSQL 18 stores NOT NULL as real, named constraints (type `n`) in pg_constraint. pgv already captures NOT NULL from the column itself; it must accept these (and decide what to do with their names and with NOT VALID / NO INHERIT forms, which are new too). | Medium |
+| T4 | gap | Claude | Extensions: pgvector is installed in schema `public`, and pgv refuses any schema that holds an extension, then lists all 241 of the extension's objects one by one (functions, types, operators, aggregates). A real feature would record "needs extension vector" and recreate it on restore, and accept extension types (`vector(20)` in `film_embedding`) as column types. | Large |
+| T5 | gap | Claude | Partitioned table `payment` (range by month) and its partitions: refused ("partitioned tables are not supported", 165 lines). Partitioning is common in real systems. | Large |
+| T6 | gap | Claude | Generated column `film.length_hours` (a VIRTUAL one, new in PostgreSQL 18) refused. pgv would need to skip their data and recreate the expression. | Medium |
+| T7 | gap | Claude | Column type `tsvector` (full-text search, `film.fulltext`) refused. Its text form is canonical, so it may only need adding to the supported types plus tests. | Small |
+| T8 | UX | Claude | The refusal is 1,348 lines; the real reasons are ~8. It should group repeats ("472 columns: ...", "extension vector: 241 objects"). | Small |
+| T9 | gap (testing) | Claude | pgv is only tested on PostgreSQL 16; T2 and T3 show PostgreSQL 18 changes the catalogs it reads. The test suite should run on 16 and 18. | Medium |
+
+## User's findings
+
+*(add yours here: what you did, what you expected, what happened; or tell Claude and it records them)*
+
+| # | Kind | What happened |
+|---|---|---|
+
+## Where the trial stands
+
+Blocked at `init`: until T2 and T3 are fixed, no realistic PostgreSQL 18 database can be versioned at all,
+and Pagila additionally needs T4-T7 (or a reduced Pagila without them) to get further.
