@@ -965,6 +965,57 @@ if os.environ.get("PGV_TEST_S3"):
 else:
     print(f"skipping {len(S3_MUTANTS)} S3 mutant(s): no PGV_TEST_S3 server configured")
 
+# PostgreSQL 18 catalog changes (decision 69): only a PostgreSQL 18+ test server can catch these, so they run
+# only when PGV_TEST_DSN points at one (e.g. the pgv-trial container on port 55433).
+PG18_TEST = 'tests/integration/test_pg18.py::'
+PG18_MUTANTS = [
+    ('pg18: internal pg_attver marker counted as a user column option', 'pgv/postgres/schema.py',
+     "WHERE o NOT LIKE 'pg\\\\_attver=%%'",
+     "WHERE true",
+     PG18_TEST + 'test_postgresql_18_internal_column_marker_is_ignored_but_real_column_options_are_refused'),
+    ('pg18: NOT NULL constraints refused like unknown kinds', 'pgv/postgres/schema.py',
+     '        if kind == "n":',
+     '        if False:',
+     PG18_TEST + 'test_not_null_tables_commit_restore_and_verify_with_the_same_constraint_names'),
+    ('pg18: a custom-named NOT NULL accepted (its name would be lost)', 'pgv/postgres/schema.py',
+     '            elif name != default_not_null_name(table, column):',
+     '            elif False:',
+     PG18_TEST + 'test_not_null_constraints_pgv_cannot_reproduce_are_refused'),
+    ('pg18: a NOT VALID NOT NULL accepted', 'pgv/postgres/schema.py',
+     '            if not validated:\n                problems.append(f"{where}: NOT VALID constraints are not supported '
+     '(validate it first)")\n            elif no_inherit:',
+     '            if False:\n                problems.append(f"{where}: NOT VALID constraints are not supported '
+     '(validate it first)")\n            elif no_inherit:',
+     PG18_TEST + 'test_not_null_constraints_pgv_cannot_reproduce_are_refused'),
+    ('pg18: NOT NULL NO INHERIT accepted', 'pgv/postgres/schema.py',
+     '            elif no_inherit:',
+     '            elif False:',
+     PG18_TEST + 'test_not_null_constraints_pgv_cannot_reproduce_are_refused'),
+    ('pg18: default name shortens the wrong part on a tie', 'pgv/postgres/schema.py',
+     '        if tn > cn:',
+     '        if tn >= cn:',
+     PG18_TEST + 'test_pgv_computes_the_default_name_exactly_as_postgresql_does'),
+    ('pg18: default name cuts a UTF-8 character in half', 'pgv/postgres/schema.py',
+     'return b[:n].decode("utf-8", "ignore")',
+     'return b[:n].decode("utf-8", "replace")',
+     PG18_TEST + 'test_pgv_computes_the_default_name_exactly_as_postgresql_does'),
+]
+
+
+def _server_major() -> int:
+    try:
+        import psycopg
+        with psycopg.connect(os.environ.get("PGV_TEST_DSN", ""), connect_timeout=5) as c:
+            return int(c.execute("SHOW server_version_num").fetchone()[0]) // 10000
+    except Exception:
+        return 0
+
+
+if _server_major() >= 18:
+    MUTANTS += PG18_MUTANTS
+else:
+    print(f"skipping {len(PG18_MUTANTS)} PostgreSQL 18 mutant(s): PGV_TEST_DSN is not a PostgreSQL 18+ server")
+
 
 if ARGS.only:
     MUTANTS = [m for m in MUTANTS if ARGS.only in m[0] or ARGS.only in m[1]]
