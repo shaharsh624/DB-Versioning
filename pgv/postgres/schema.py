@@ -97,6 +97,25 @@ class Index:
 
 
 @dataclass(frozen=True)
+class Partition:
+    """One partition of a partitioned table (decision 72).  The table's rows are versioned as ONE logical table
+    (read and loaded through the root, PostgreSQL routes each row); a partition is schema: its bound, its
+    own keys, indexes, CHECKs and foreign keys, and the names of what it got from its parent.
+
+    Its columns are always exactly the root's (capture refuses anything else), so they are not stored."""
+    name: str
+    parent: str                                   # the root, or a partition that is itself partitioned
+    bound: str                                    # pg_get_expr(relpartbound): FOR VALUES ... | DEFAULT
+    partition_by: str | None = None               # itself partitioned: pg_get_partkeydef, e.g. LIST (region)
+    not_null_names: tuple[tuple[str, str], ...] = ()   # PostgreSQL 18: (column, NOT NULL constraint name)
+    # what PostgreSQL attached to the parent's keys and indexes, under THIS partition's own names:
+    # ("key", parent constraint, name, constraint definition) | ("index", parent index, name, CREATE INDEX)
+    attached: tuple[tuple[str, str, str, str], ...] = ()
+    constraints: tuple[Constraint, ...] = ()      # its own (p u x c f), not inherited from the parent
+    indexes: tuple[Index, ...] = ()               # its own plain indexes
+
+
+@dataclass(frozen=True)
 class Table:
     name: str
     columns: tuple[Column, ...]   # in table order (attnum)
@@ -107,6 +126,8 @@ class Table:
     # columns) that the user chose with `pgv key set`; then `pk` holds that constraint's columns.
     key_source: str | None = None
     generated: tuple[GeneratedColumn, ...] = ()     # decision 70: by position; never part of the data
+    partition_by: str | None = None                 # decision 72: pg_get_partkeydef, e.g. RANGE (payment_date)
+    partitions: tuple[Partition, ...] = ()          # parents before their own partitions, then by name
 
     def __post_init__(self) -> None:
         if isinstance(self.pk, str):
@@ -128,7 +149,20 @@ class Table:
         data = tuple(c for c in columns if isinstance(c, Column))
         gens = tuple(GeneratedColumn(c.name, c.type, c.expression, c.kind, i, c.not_null)
                      for i, c in enumerate(columns) if isinstance(c, GeneratedColumn))
-        return Table(self.name, data, self.pk, self.constraints, self.indexes, self.key_source, gens)
+        return Table(self.name, data, self.pk, self.constraints, self.indexes, self.key_source, gens,
+                     self.partition_by, self.partitions)
+
+    def partition_foreign_keys(self) -> tuple[Constraint, ...]:
+        """Decision 72: foreign keys a partitioned table has on EVERY leaf partition (Pagila defines them per
+        partition).  Merge treats each as the table's own foreign key (one per definition, named after the
+        first partition's) when it renumbers ids by identity.  Capture refused partial ones."""
+        seen: dict[str, Constraint] = {}
+        for p in self.partitions:
+            for c in p.constraints:
+                if c.kind == "f" and c.definition not in seen:
+                    seen[c.definition] = c
+        own = {c.definition for c in self.constraints if c.kind == "f"}
+        return tuple(c for d, c in seen.items() if d not in own)
 
     @property
     def key_kind(self) -> str:
@@ -239,7 +273,10 @@ def encode_schema(s: Schema) -> bytes:
                        **({"key_source": t.key_source} if t.key_source is not None else {}),
                        **({"generated": [{"name": g.name, "type": g.type, "expression": g.expression,
                                           "kind": g.kind, "position": g.position, "not_null": g.not_null}
-                                         for g in t.generated]} if t.generated else {})}
+                                         for g in t.generated]} if t.generated else {}),
+                       **({"partition_by": t.partition_by,
+                           "partitions": [_encode_partition(p) for p in t.partitions]}
+                          if t.partition_by is not None else {})}
                    for n, t in s.tables.items()},
     })
 
@@ -302,6 +339,11 @@ def decode_schema(blob: bytes) -> Schema:
     tables: dict[str, Table] = {}
     for n, t in require_fields(d["tables"], set(d["tables"]), "tables").items():
         key_source = _opt_str(t.pop("key_source", None), "key source") if isinstance(t, dict) else None
+        partition_by = _opt_str(t.pop("partition_by", None), "partition key") if isinstance(t, dict) else None
+        partitions = tuple(_decode_partition(p, n) for p in req_list(
+            t.pop("partitions", []) if isinstance(t, dict) else [], f"table {n} partitions"))
+        if partitions and partition_by is None:
+            raise ManifestFormatError(f"table {n}: partitions without a partition key")
         gens = []
         for g in req_list(t.pop("generated", []) if isinstance(t, dict) else [], f"table {n} generated columns"):
             require_fields(g, {"name", "type", "expression", "kind", "position", "not_null"}, f"generated column of {n}")
@@ -338,7 +380,9 @@ def decode_schema(blob: bytes) -> Schema:
             raise ManifestFormatError(f"table {n}: primary key {pk!r} is not made of its columns")
         if key_source == "":                 # it may name a constraint removed since (decision 55): kept as is
             raise ManifestFormatError(f"table {n}: empty key source")
-        tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx), key_source, tuple(gens))
+        tables[n] = Table(n, tuple(cols), pk, tuple(cons), tuple(idx), key_source, tuple(gens), partition_by,
+                          partitions)
+        _check_partition_tree(tables[n])
         names = [c.name for c in cols] + [g.name for g in gens]
         if len(set(names)) != len(names):
             raise ManifestFormatError(f"table {n}: a column name appears twice")
@@ -440,8 +484,7 @@ def _capture_extensions(conn, ns: int, needed: set[str], problems: list[str]) ->
     return out
 
 
-_REL_KIND = {"v": "view", "m": "materialized view", "f": "foreign table", "c": "composite type",
-             "p": "partitioned table", "I": "partitioned index"}
+_REL_KIND = {"v": "view", "m": "materialized view", "f": "foreign table", "c": "composite type"}
 
 
 def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) -> None:
@@ -449,13 +492,19 @@ def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) ->
         SELECT c.relname, c.relkind::text, c.relpersistence::text, c.relispartition, c.relrowsecurity,
                c.relforcerowsecurity, c.reloptions, c.reltablespace <> 0, c.relacl IS NOT NULL,
                c.relreplident::text,
-               EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid),
+               -- old-style inheritance (INHERITS): a parent or child that is not a partitioned table/index
+               EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent
+                       WHERE (i.inhrelid = c.oid OR i.inhparent = c.oid) AND p.relkind NOT IN ('p', 'I')),
                obj_description(c.oid, 'pg_class') IS NOT NULL,
                (SELECT x.extname FROM pg_depend d JOIN pg_extension x ON x.oid = d.refobjid
-                WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+                WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'),
+               -- a partition whose parent, or a partitioned table with a partition, in ANOTHER schema
+               EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_class o ON o.oid = CASE WHEN i.inhrelid = c.oid
+                       THEN i.inhparent ELSE i.inhrelid END
+                       WHERE (i.inhrelid = c.oid OR i.inhparent = c.oid) AND o.relnamespace <> c.relnamespace)
         FROM pg_class c WHERE c.relnamespace = %s ORDER BY c.relname""", (ns,)).fetchall()
     for (name, kind, persistence, is_partition, rls, force_rls, options, tablespace, acl, replident,
-         inherits, comment, extension) in rows:
+         inherits, comment, extension, elsewhere) in rows:
         if extension is not None:
             # an extension's own table or sequence holds rows that are the extension's business (and
             # its "configuration tables" hold the user's): not versioned.  Its other relations (views,
@@ -473,21 +522,25 @@ def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) ->
         if kind in _REL_KIND:
             problems.append(f"{name}: {_REL_KIND[kind]}s are not supported")
             continue
-        if kind not in ("r", "S", "i"):
+        if kind not in ("r", "S", "i", "p", "I"):
             problems.append(f"{name}: relation kind {kind!r} is not supported")
             continue
-        what = {"r": "table", "S": "sequence", "i": "index"}[kind]
+        what = {"r": "table", "S": "sequence", "i": "index", "p": "table", "I": "index"}[kind]
         if persistence == "u":
             problems.append(f"{what} {name}: UNLOGGED {what}{'es' if what == 'index' else 's'} are not supported")
         if persistence == "t":
             problems.append(f"{what} {name}: temporary objects cannot be versioned")
-        if is_partition or inherits:
-            problems.append(f"table {name}: partitioning/inheritance is not supported")
-        if options and kind != "i":            # index options are part of pg_get_indexdef's text
+        if inherits:
+            problems.append(f"{what} {name}: table inheritance (INHERITS) is not supported (declarative "
+                            f"partitioning, PARTITION BY, is)")
+        if elsewhere and kind in ("r", "p"):
+            problems.append(f"table {name}: a partition and its partitioned table in different schemas are "
+                            f"not supported")
+        if options and kind not in ("i", "I"):            # index options are part of pg_get_indexdef's text
             problems.append(f"{what} {name}: storage parameters {options} are not supported")
         if tablespace:
             problems.append(f"{what} {name}: a non-default tablespace is not supported")
-        if acl and kind != "i":
+        if acl and kind not in ("i", "I"):
             warnings.append(f"{what} {name}: GRANTs are not preserved")
         if kind == "r" and replident != "d":
             warnings.append(f"table {name}: REPLICA IDENTITY setting is not preserved")
@@ -693,9 +746,11 @@ def _capture_tables(conn, ns: int, schema: str, enums: dict[str, tuple[str, ...]
                     problems: list[str], warnings: list[str],
                     chosen: dict[str, tuple[str, tuple[str, ...]]]) -> dict[str, Table]:
     tables: dict[str, Table] = {}
-    rels = conn.execute("SELECT oid, relname FROM pg_class WHERE relnamespace = %s AND relkind = 'r' "
-                        "ORDER BY relname", (ns,)).fetchall()
-    for oid, name in rels:
+    # plain tables and partitioned ROOTS; partitions belong to their root (decision 72)
+    rels = conn.execute(f"SELECT c.oid, c.relname, c.relkind = 'p' FROM pg_class c WHERE c.relnamespace = %s "
+                        f"AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND {not_member('pg_class', 'c.oid')} "
+                        f"ORDER BY c.relname", (ns,)).fetchall()
+    for oid, name, partitioned in rels:
         gens: list[GeneratedColumn] = []
         cols = _capture_columns(conn, oid, name, ns, enums, problems, warnings, gens)
         pk = _primary_key(conn, oid)
@@ -711,8 +766,12 @@ def _capture_tables(conn, ns: int, schema: str, enums: dict[str, tuple[str, ...]
         cons = _capture_constraints(conn, oid, name, ns, problems)
         idx = _capture_indexes(conn, oid, name, problems, warnings)
         keys_ok = _generated_in_keys(conn, oid, name, gens, pk, source, problems)
+        partition_by, parts = None, ()
+        if partitioned:
+            partition_by, parts = _capture_partitions(conn, oid, name, ns, cols or [], problems)
         if cols is not None and pk is not None and keys_ok:
-            tables[name] = Table(name, tuple(cols), pk, tuple(cons), tuple(idx), source, tuple(gens))
+            tables[name] = Table(name, tuple(cols), pk, tuple(cons), tuple(idx), source, tuple(gens),
+                                 partition_by, parts)
     return tables
 
 
@@ -991,3 +1050,175 @@ def extension_members_digest(conn, name: str) -> str:
     for (line,) in sorted(rows):              # sorted by Python, never by a collation
         h.update(line.encode() + b"\n")
     return h.hexdigest()
+
+
+def _encode_partition(p: Partition) -> dict:
+    return {"name": p.name, "parent": p.parent, "bound": p.bound, "partition_by": p.partition_by,
+            "not_null_names": [list(x) for x in p.not_null_names], "attached": [list(x) for x in p.attached],
+            "constraints": [{"name": c.name, "kind": c.kind, "definition": c.definition} for c in p.constraints],
+            "indexes": [{"name": i.name, "definition": i.definition} for i in p.indexes]}
+
+
+def _decode_partition(x: object, table: str) -> Partition:
+    where = f"partition of {table}"
+    require_fields(x, {"name", "parent", "bound", "partition_by", "not_null_names", "attached", "constraints",
+                       "indexes"}, where)
+
+    def pairs(v, n: int, what: str) -> tuple:
+        out = []
+        for item in req_list(v, what):
+            item = req_list(item, what)
+            if len(item) != n:
+                raise ManifestFormatError(f"{where}: each {what} entry has {n} parts")
+            out.append(tuple(req_str(s, what) for s in item))
+        return tuple(out)
+    attached = pairs(x["attached"], 4, "attached object")
+    if any(a[0] not in ("key", "index") for a in attached):
+        raise ManifestFormatError(f"{where}: an attached object is a key or an index")
+    cons = []
+    for c in req_list(x["constraints"], f"{where} constraints"):
+        require_fields(c, {"name", "kind", "definition"}, f"constraint of a {where}")
+        if c["kind"] not in CONSTRAINT_KINDS:
+            raise ManifestFormatError(f"constraint kind {c['kind']!r} is not one of {CONSTRAINT_KINDS}")
+        cons.append(Constraint(req_str(c["name"], "constraint name"), c["kind"],
+                               req_str(c["definition"], "constraint definition")))
+    idx = [Index(req_str(i["name"], "index name"), req_str(i["definition"], "index definition"))
+           for i in (require_fields(i, {"name", "definition"}, f"index of a {where}")
+                     for i in req_list(x["indexes"], f"{where} indexes"))]
+    return Partition(req_str(x["name"], "partition name"), req_str(x["parent"], "partition parent"),
+                     req_str(x["bound"], "partition bound"), _opt_str(x["partition_by"], "partition key"),
+                     pairs(x["not_null_names"], 2, "NOT NULL name"), attached, tuple(cons), tuple(idx))
+
+
+def _check_partition_tree(t: Table) -> None:
+    """Every partition's parent comes before it (the root first), names are unique."""
+    known = {t.name: t.partition_by}
+    for p in t.partitions:
+        if p.name in known:
+            raise ManifestFormatError(f"table {t.name}: partition {p.name} appears twice")
+        if known.get(p.parent, None) is None:
+            raise ManifestFormatError(f"table {t.name}: partition {p.name} comes before its parent {p.parent}, "
+                                      f"or its parent is not partitioned")
+        known[p.name] = p.partition_by
+
+
+_COLUMN_SHAPE = """
+    SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity::text,
+           a.attgenerated::text, pg_get_expr(d.adbin, d.adrelid)
+    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"""
+
+
+def _capture_partitions(conn, root: int, table: str, ns: int, cols: list[Column],
+                        problems: list[str]) -> tuple[str, tuple[Partition, ...]]:
+    """The partition tree of `root` (decision 72): parents before their partitions, then by name."""
+    (partition_by,) = conn.execute("SELECT pg_get_partkeydef(%s)", (root,)).fetchone()
+    if any(c.identity for c in cols):
+        problems.append(f"table {table}: an identity column in a partitioned table is not supported (use a "
+                        f"sequence DEFAULT, like serial)")
+    shape = conn.execute(_COLUMN_SHAPE, (root,)).fetchall()
+    rows = conn.execute("""
+        WITH RECURSIVE tree(oid, parent, depth) AS (
+            SELECT i.inhrelid, i.inhparent, 1 FROM pg_inherits i WHERE i.inhparent = %s
+            UNION ALL
+            SELECT i.inhrelid, i.inhparent, t.depth + 1 FROM pg_inherits i JOIN tree t ON i.inhparent = t.oid)
+        SELECT c.oid, c.relname, p.relname, c.relkind::text, pg_get_expr(c.relpartbound, c.oid),
+               CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END
+        FROM tree t JOIN pg_class c ON c.oid = t.oid JOIN pg_class p ON p.oid = t.parent
+        ORDER BY t.depth, c.relname""", (root,)).fetchall()
+    leaves: dict[str, set[str]] = {}            # leaf partition -> definitions of the foreign keys it has
+    inherited_fks: dict[str, set[str]] = {table: set()}
+    out: list[Partition] = []
+    for oid, name, parent, kind, bound, sub_by in rows:
+        where = f"partition {name} of {table}"
+        if conn.execute(_COLUMN_SHAPE, (oid,)).fetchall() != shape:
+            problems.append(f"{where}: its columns (order, types, NOT NULL, defaults or generated expressions) "
+                            f"differ from {table}'s (was it attached from another table?): not supported")
+            continue
+        not_null, attached, cons, own_fks = [], [], [], set()
+        for (cname, ckind, cdef, validated, local, inherited, parent_con, column, no_inherit,
+             parent_con_name) in conn.execute("""
+                SELECT con.conname, con.contype::text, pg_get_constraintdef(con.oid), con.convalidated,
+                       con.conislocal, con.coninhcount > 0, con.conparentid <> 0,
+                       (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = con.conrelid
+                        AND a.attnum = con.conkey[1]), con.connoinherit,
+                       (SELECT pc.conname FROM pg_constraint pc WHERE pc.oid = con.conparentid)
+                FROM pg_constraint con WHERE con.conrelid = %s ORDER BY con.conname""", (oid,)):
+            what = f"{where}: constraint {cname}"
+            if not validated:
+                problems.append(f"{what}: NOT VALID constraints are not supported (validate it first)")
+            elif ckind == "n":                          # PostgreSQL 18: its name is kept (decision 72)
+                if no_inherit:
+                    problems.append(f"{what}: NOT NULL ... NO INHERIT is not supported")
+                not_null.append((column, cname))
+            elif parent_con and ckind in ("p", "u", "x"):
+                attached.append(("key", parent_con_name, cname, cdef))
+            elif parent_con and ckind == "f":
+                if cname != parent_con_name:
+                    problems.append(f"{what}: a copy of {parent_con_name} under another name is not supported")
+            elif inherited:
+                pass                                    # a CHECK of the parent: comes back with it
+            elif ckind not in CONSTRAINT_KINDS:
+                problems.append(f"{what}: constraint type {ckind!r} is not supported")
+            elif ckind == "f" and conn.execute("SELECT c.relnamespace <> %s FROM pg_constraint con JOIN pg_class c "
+                                               "ON c.oid = con.confrelid WHERE con.conrelid = %s AND con.conname = %s",
+                                               (ns, oid, cname)).fetchone()[0]:
+                problems.append(f"{what}: references a table in another schema")
+            else:
+                cons.append(Constraint(cname, ckind, cdef))
+                if ckind == "f":
+                    own_fks.add(cdef)
+        idx = []
+        for iname, idef, valid, parent_index, by_constraint in conn.execute("""
+                SELECT c.relname, pg_get_indexdef(i.indexrelid), i.indisvalid AND i.indisready,
+                       (SELECT pc.relname FROM pg_inherits h JOIN pg_class pc ON pc.oid = h.inhparent
+                        WHERE h.inhrelid = i.indexrelid),
+                       EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = i.indexrelid
+                               AND con.conrelid = i.indrelid AND con.contype IN ('p', 'u', 'x'))
+                FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                WHERE i.indrelid = %s ORDER BY c.relname""", (oid,)):
+            if not valid and kind != "p":
+                problems.append(f"{where}: index {iname} is invalid; drop or REINDEX it first")
+            elif by_constraint:
+                pass                                    # recreated by its key
+            elif parent_index is not None:
+                attached.append(("index", parent_index, iname, idef))
+            else:
+                idx.append(Index(iname, idef))
+        inherited_fks[name] = inherited_fks.get(parent, set()) | own_fks
+        if kind == "r":
+            leaves[name] = inherited_fks[name]
+        out.append(Partition(name, parent, bound, sub_by, tuple(sorted(not_null)), tuple(sorted(attached)),
+                             tuple(cons), tuple(idx)))
+    every = set.intersection(*leaves.values()) if leaves else set()
+    for definition in sorted(set().union(*leaves.values()) - every if leaves else ()):
+        missing = sorted(n for n, fks in leaves.items() if definition not in fks)
+        problems.append(f"table {table}: the foreign key {definition} exists on some of its partitions but not on "
+                        f"{', '.join(missing[:3])}{' ...' if len(missing) > 3 else ''}; merge could not renumber the "
+                        f"ids it references safely: add it to every partition (or to {table} itself)")
+    return partition_by, tuple(out)
+
+
+def order_partitions(root: str, partitions) -> tuple[Partition, ...]:
+    """Parents before their partitions, then by name (how capture orders them; used after a merge).  A
+    partition whose parent is missing is left out here; the merge reports it (see schema_merge)."""
+    children: dict[str, list[Partition]] = {}
+    for p in partitions:
+        children.setdefault(p.parent, []).append(p)
+    out: list[Partition] = []
+    level = [root]
+    while level:
+        nxt = []
+        for parent in level:
+            for p in children.get(parent, []):
+                out.append(p)
+                nxt.append(p.name)
+        level = nxt
+    return tuple(sorted(out, key=lambda p: (_depth(p, {x.name: x for x in partitions}), p.name)))
+
+
+def _depth(p: Partition, by_name: dict) -> int:
+    d = 1
+    while p.parent in by_name:
+        p, d = by_name[p.parent], d + 1
+    return d

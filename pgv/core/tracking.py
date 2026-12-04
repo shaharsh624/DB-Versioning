@@ -105,19 +105,22 @@ BEGIN
     RETURN NULL;
   END IF;
   IF TG_OP = 'INSERT' THEN
-    INSERT INTO pgv_track.changes (tbl, op, new_key) VALUES (TG_TABLE_NAME, 'I', {new_key});
+    INSERT INTO pgv_track.changes (tbl, op, new_key) VALUES ({tbl}, 'I', {new_key});
   ELSIF TG_OP = 'DELETE' THEN
-    INSERT INTO pgv_track.changes (tbl, op, old_key) VALUES (TG_TABLE_NAME, 'D', {old_key});
+    INSERT INTO pgv_track.changes (tbl, op, old_key) VALUES ({tbl}, 'D', {old_key});
   ELSIF TG_OP = 'UPDATE' THEN
     IF {old_key} IS DISTINCT FROM {new_key} THEN
-      INSERT INTO pgv_track.changes (tbl, op, old_key, new_key) VALUES (TG_TABLE_NAME, 'U', {old_key}, {new_key});
+      INSERT INTO pgv_track.changes (tbl, op, old_key, new_key) VALUES ({tbl}, 'U', {old_key}, {new_key});
     END IF;
   ELSIF TG_OP = 'TRUNCATE' THEN
-    INSERT INTO pgv_track.changes (tbl, op) VALUES (TG_TABLE_NAME, 'T');
+    INSERT INTO pgv_track.changes (tbl, op) VALUES ({tbl}, 'T');
   END IF;
   RETURN NULL;
 END $pgv$""").format(fn=sql.Identifier(function_name(table.name)), settings=settings,
-                     new_key=new_key, old_key=old_key)
+                     new_key=new_key, old_key=old_key,
+                     # the table's own name, not TG_TABLE_NAME: on a partitioned table PostgreSQL runs a copy
+                     # of the trigger on each partition, where TG_TABLE_NAME is the partition (decision 72)
+                     tbl=sql.Literal(table.name))
 
 
 def ensure_triggers(conn: psycopg.Connection, schema: Schema) -> None:
@@ -163,7 +166,8 @@ def remove(conn: psycopg.Connection, schema_name: str) -> None:
     for (table, trigger) in conn.execute("""
             SELECT c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
             JOIN pg_proc p ON p.oid = t.tgfoid
-            WHERE p.pronamespace = %s::regnamespace AND t.tgname IN (%s, %s)""",
+            WHERE p.pronamespace = %s::regnamespace AND t.tgname IN (%s, %s)
+              AND t.tgparentid = 0       -- a partition's copy goes with its parent's trigger""",
             (SCHEMA, ROW_TRIGGER, TRUNCATE_TRIGGER)).fetchall():
         conn.execute(sql.SQL("DROP TRIGGER {} ON {}").format(
             sql.Identifier(trigger), sql.Identifier(schema_name, table)))

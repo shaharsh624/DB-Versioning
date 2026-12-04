@@ -218,8 +218,8 @@ REFUSED = [
     ("CREATE TYPE r AS RANGE (subtype = pg_lsn); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),
     ("CREATE TYPE pair AS (a int, b point); CREATE TABLE t (id int PRIMARY KEY, p pair)", "composite type pair"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE RULE nope AS ON DELETE TO t DO INSTEAD NOTHING", "rule nope"),
-    ("CREATE TABLE t (id int, PRIMARY KEY (id)) PARTITION BY RANGE (id)", "partitioned table"),
-    ("CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (x int) INHERITS (p)", "partitioning/inheritance"),
+    # decision 72: declarative partitioning is versioned (tests/integration/test_partitions.py)
+    ("CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (x int) INHERITS (p)", "table inheritance (INHERITS)"),
     ("CREATE UNLOGGED TABLE t (id int PRIMARY KEY)", "UNLOGGED"),
     ("CREATE TABLE t (id int PRIMARY KEY) WITH (fillfactor = 70)", "storage parameters"),
     ("CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED PRIMARY KEY)",       # decision 70

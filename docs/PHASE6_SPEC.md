@@ -1,4 +1,4 @@
-# Phase 6: extensions and partitioned tables (questions answered; waiting for approval to build)
+# Phase 6: extensions and partitioned tables (6a, 6b, 6c built 2026-12-04: decisions 71, 72; 6d: Pagila blocked by T10)
 
 Why: the Pagila trial (docs/TRIAL_PAGILA.md) showed that a realistic PostgreSQL 18 database is refused at
 `pgv init` for two remaining reasons: an **extension** (pgvector, finding T4) and a **partitioned table**
@@ -49,8 +49,12 @@ partitions can themselves be partitioned. A primary key must include the partiti
 
 Proposal (question P1): **version a partitioned table as ONE logical table.**
 * Data: read and saved through the parent, as one table; restore creates the parent and every partition
-  with its bounds, then loads through the parent (PostgreSQL routes each row). A row whose date changes moves
-  partitions: for pgv that is an ordinary update, not a delete plus an insert.
+  with its bounds, then loads through the parent (PostgreSQL routes each row). ~~A row whose date changes moves
+  partitions: for pgv that is an ordinary update, not a delete plus an insert.~~ **Corrected 2026-12-04 while
+  building:** this was wrong. PostgreSQL requires the partition column in the primary key, so a row that moves
+  partitions always changes its key: snapshot comparison sees a delete plus an insert (as for any key change),
+  and tracking cannot follow it either, because PostgreSQL runs the move as a DELETE and an INSERT and fires no
+  UPDATE trigger. A merge then reports it as a conflict (tested); it never guesses.
 * Schema: the partitioning rule (`RANGE (payment_date)`), and each partition with its bounds
   (`FOR VALUES FROM ... TO ...`, `DEFAULT`, `IN (...)`, `MODULUS/REMAINDER`) and its own sub-partitioning.
   Adding or removing a partition is a schema change; diff and merge handle partitions by name (two
@@ -72,7 +76,11 @@ Proposal (question P1): **version a partitioned table as ONE logical table.**
 
 ## 6d. Finish the Pagila trial
 
-With 6a-6c built, `pgv init` must accept Pagila unchanged. Then the team trial continues as planned:
+**Status 2026-12-04:** with 6a-6c built, `pgv init` on Pagila reports 3 problems (was 1,348), all one new
+finding, T10 (docs/TRIAL_PAGILA.md): Pagila defines its three foreign keys on only 6 of its partitions
+(2022_01 to 2022_06), which rule P2 refuses. The user decides how to go on.
+
+Planned: with 6a-6c built, `pgv init` must accept Pagila unchanged. Then the team trial continues as planned:
 branches, merges with id collisions, conflicts, push/clone, the web UI, timing and storage numbers.
 
 ## Order and size

@@ -115,10 +115,16 @@ def capture_objects(conn: psycopg.Connection, ns: int, schema: str, domains: set
                     problems: list[str], warnings: list[str]) -> dict[str, SchemaObject]:
     objs: list[SchemaObject] = []
     keys: dict[tuple[str, int], str] = {}          # (catalog, oid) -> object key, for dependencies
-    rel = conn.execute("SELECT oid, relname, relkind::text FROM pg_class WHERE relnamespace = %s "
-                       "AND relkind IN ('r', 'v', 'm')", (ns,)).fetchall()
+    # a partition counts as its partitioned table (decision 72: one logical table, by its root's name)
+    rel = conn.execute("SELECT c.oid, coalesce((SELECT r.relname FROM pg_class r WHERE r.oid = pg_partition_root(c.oid)), "
+                       "c.relname), c.relkind::text FROM pg_class c WHERE c.relnamespace = %s "
+                       "AND c.relkind IN ('r', 'p', 'v', 'm')", (ns,)).fetchall()
+    root_of: dict[str, str] = {}
     for oid, name, kind in rel:
-        keys[("pg_class", oid)] = {"r": "table", "v": "view", "m": "materialized view"}[kind] + f":{name}"
+        keys[("pg_class", oid)] = {"r": "table", "p": "table", "v": "view", "m": "materialized view"}[kind] + f":{name}"
+    for name, root in conn.execute("SELECT c.relname, r.relname FROM pg_class c JOIN pg_class r "
+                                   "ON r.oid = pg_partition_root(c.oid) WHERE c.relnamespace = %s", (ns,)):
+        root_of[name] = root
 
     funcs = conn.execute("""
         SELECT p.oid, p.oid::regprocedure::text, p.prokind::text, l.lanname, p.prosqlbody IS NOT NULL,
@@ -294,13 +300,14 @@ def capture_objects(conn: psycopg.Connection, ns: int, schema: str, domains: set
     # row-level security switches and policies
     for table, tname, rls, force in conn.execute("""
             SELECT quote_ident(relname), relname, relrowsecurity, relforcerowsecurity FROM pg_class
-            WHERE relnamespace = %s AND relkind = 'r' AND (relrowsecurity OR relforcerowsecurity)
+            WHERE relnamespace = %s AND relkind IN ('r', 'p') AND (relrowsecurity OR relforcerowsecurity)
             ORDER BY relname""", (ns,)):
         on = ([f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"] if rls else []) + \
              ([f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY"] if force else [])
         off = ([f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"] if rls else []) + \
               ([f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"] if force else [])
-        objs.append(SchemaObject("row security", tname, "after data", tuple(on), tuple(off), (f"table:{tname}",)))
+        objs.append(SchemaObject("row security", tname, "after data", tuple(on), tuple(off),
+                                 (f"table:{root_of.get(tname, tname)}",)))
     for poid, table, tname, pname, permissive, cmd, roles, qual, check in conn.execute("""
             SELECT p.oid, quote_ident(c.relname), c.relname, quote_ident(p.polname), p.polpermissive, p.polcmd::text,
                    ARRAY(SELECT CASE WHEN r = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r)) END
@@ -316,25 +323,27 @@ def capture_objects(conn: psycopg.Connection, ns: int, schema: str, domains: set
                 + (f" WITH CHECK ({check})" if check else ""))
         objs.append(SchemaObject("policy", f"{tname}.{pname}", "after data", (stmt,),
                                  (f"DROP POLICY {pname} ON {table}",),
-                                 tuple(sorted({f"table:{tname}", *deps_of("pg_policy", poid)}))))
+                                 tuple(sorted({f"table:{root_of.get(tname, tname)}", *deps_of("pg_policy", poid)}))))
 
     # triggers (not the internal ones PostgreSQL creates for foreign keys)
     for oid, table, tname, trig, enabled, relkind in conn.execute("""
             SELECT t.oid, quote_ident(c.relname), c.relname, quote_ident(t.tgname), t.tgenabled::text, c.relkind::text
             FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
             WHERE c.relnamespace = %s AND NOT t.tgisinternal
+              AND t.tgparentid = 0      -- a partition's copy of its parent's trigger comes back with it
               -- pgv's own identity-tracking triggers (Phase 4d) are never versioned
               AND NOT (t.tgname IN ('pgv_track', 'pgv_track_truncate') AND EXISTS (SELECT 1 FROM pg_proc tp WHERE tp.oid = t.tgfoid AND tp.pronamespace = to_regnamespace('pgv_track')))
             ORDER BY c.relname, t.tgname""", (ns,)):
         (definition,) = conn.execute("SELECT pg_get_triggerdef(%s)", (oid,)).fetchone()
         create = [definition]
         if enabled != "O":
-            if relkind != "r":
+            if relkind not in ("r", "p"):
                 problems.append(f"trigger {trig} on {tname}: a disabled trigger on a view is not supported")
                 continue
             create.append(f"ALTER TABLE {table} " + {"D": "DISABLE TRIGGER", "R": "ENABLE REPLICA TRIGGER",
                                                      "A": "ENABLE ALWAYS TRIGGER"}[enabled] + f" {trig}")
-        on = f"table:{tname}" if relkind == "r" else f"{'view' if relkind == 'v' else 'materialized view'}:{tname}"
+        on = (f"table:{root_of.get(tname, tname)}" if relkind in ("r", "p") else
+              f"{'view' if relkind == 'v' else 'materialized view'}:{tname}")
         objs.append(SchemaObject("trigger", f"{tname}.{trig}", "after data", tuple(create),
                                  (f"DROP TRIGGER {trig} ON {table}",), tuple(sorted({on, *deps_of("pg_trigger", oid)}))))
 

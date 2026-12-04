@@ -170,29 +170,51 @@ def pre_data(schema: Schema) -> list[sql.Composable]:
                        + _sequence_options(seq, with_type=True))
     identity_seq = {s.owned_by: s for s in schema.sequences.values() if s.identity and s.owned_by}
     for table in schema.tables.values():
-        cols = []
-        for c in table.column_order():
-            if isinstance(c, GeneratedColumn):     # decision 70: recreated from its formula, at its position
-                col = sql.SQL("{} ").format(sql.Identifier(c.name)) + sql.SQL(c.type) + sql.SQL(
-                    " GENERATED ALWAYS AS (") + sql.SQL(c.expression) + sql.SQL(") ") + sql.SQL(c.kind.upper())
-                if c.not_null:
-                    col += sql.SQL(" NOT NULL")
-                cols.append(col)
-                continue
-            col = sql.SQL("{} ").format(sql.Identifier(c.name)) + sql.SQL(c.type)
-            if c.identity:
-                seq = identity_seq.get((table.name, c.name))
-                if seq is None:
-                    raise ValueError(f"identity column {table.name}.{c.name} has no captured sequence")
-                col += sql.SQL(" GENERATED {} AS IDENTITY (SEQUENCE NAME {} ").format(
-                    sql.SQL("ALWAYS" if c.identity == "always" else "BY DEFAULT"), sql.Identifier(ns, seq.name)
-                ) + _sequence_options(seq, with_type=False) + sql.SQL(")")
-            elif c.default is not None:
-                col += sql.SQL(" DEFAULT ") + sql.SQL(c.default)
-            if c.not_null:
-                col += sql.SQL(" NOT NULL")
-            cols.append(col)
-        out.append(sql.SQL("CREATE TABLE {} ({})").format(sql.Identifier(ns, table.name), sql.SQL(", ").join(cols)))
+        cols = [_column_sql(ns, table, c, identity_seq) for c in table.column_order()]
+        stmt = sql.SQL("CREATE TABLE {} ({})").format(sql.Identifier(ns, table.name), sql.SQL(", ").join(cols))
+        if table.partition_by is not None:             # decision 72
+            out.append(stmt + sql.SQL(" PARTITION BY ") + sql.SQL(table.partition_by))
+            out += _partitions_pre_data(ns, table)
+        else:
+            out.append(stmt)
+    return out
+
+
+def _column_sql(ns: str, table, c, identity_seq: dict, not_null_name: str | None = None) -> sql.Composable:
+    nn = (sql.SQL(" CONSTRAINT {} NOT NULL").format(sql.Identifier(not_null_name)) if not_null_name
+          else sql.SQL(" NOT NULL"))
+    if isinstance(c, GeneratedColumn):         # decision 70: recreated from its formula, at its position
+        col = sql.SQL("{} ").format(sql.Identifier(c.name)) + sql.SQL(c.type) + sql.SQL(
+            " GENERATED ALWAYS AS (") + sql.SQL(c.expression) + sql.SQL(") ") + sql.SQL(c.kind.upper())
+        return col + nn if c.not_null else col
+    col = sql.SQL("{} ").format(sql.Identifier(c.name)) + sql.SQL(c.type)
+    if c.identity:
+        seq = identity_seq.get((table.name, c.name))
+        if seq is None:
+            raise ValueError(f"identity column {table.name}.{c.name} has no captured sequence")
+        col += sql.SQL(" GENERATED {} AS IDENTITY (SEQUENCE NAME {} ").format(
+            sql.SQL("ALWAYS" if c.identity == "always" else "BY DEFAULT"), sql.Identifier(ns, seq.name)
+        ) + _sequence_options(seq, with_type=False) + sql.SQL(")")
+    elif c.default is not None:
+        col += sql.SQL(" DEFAULT ") + sql.SQL(c.default)
+    return col + nn if c.not_null else col
+
+
+def _partitions_pre_data(ns: str, table) -> list[sql.Composable]:
+    """Decision 72.  Each partition is created as a table with the root's columns (and, on PostgreSQL 18, its
+    own NOT NULL constraint names), then ATTACHed with its bound: PostgreSQL does not let an inherited
+    constraint be renamed, and a partition made with PARTITION OF would get its parent's names.  Attaching
+    an empty table costs nothing (there is nothing to check yet)."""
+    out: list[sql.Composable] = []
+    for p in table.partitions:
+        names = dict(p.not_null_names)
+        cols = [_column_sql(ns, table, c, {}, names.get(c.name)) for c in table.column_order()]
+        stmt = sql.SQL("CREATE TABLE {} ({})").format(sql.Identifier(ns, p.name), sql.SQL(", ").join(cols))
+        if p.partition_by is not None:
+            stmt += sql.SQL(" PARTITION BY ") + sql.SQL(p.partition_by)
+        out.append(stmt)
+        out.append(sql.SQL("ALTER TABLE {} ATTACH PARTITION {} ").format(
+            sql.Identifier(ns, p.parent), sql.Identifier(ns, p.name)) + sql.SQL(p.bound))
     return out
 
 
@@ -206,25 +228,43 @@ def post_data(schema: Schema, *, objects: bool = True) -> list[sql.Composable]:
             out.append(sql.SQL("ALTER SEQUENCE {} OWNED BY {}").format(
                 sql.Identifier(ns, seq.name), sql.Identifier(ns, t, c)))
 
-    def add(table: str, name: str, definition: str) -> sql.Composable:
-        return sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} ").format(
-            sql.Identifier(ns, table), sql.Identifier(name)) + sql.SQL(definition)
+    def add(table: str, name: str, definition: str, only: bool = False) -> sql.Composable:
+        return sql.SQL("ALTER TABLE {}{} ADD CONSTRAINT {} ").format(
+            sql.SQL("ONLY " if only else ""), sql.Identifier(ns, table), sql.Identifier(name)) + sql.SQL(definition)
+
+    def attach(parent: str, child: str) -> sql.Composable:
+        return sql.SQL("ALTER INDEX {} ATTACH PARTITION {}").format(sql.Identifier(ns, parent),
+                                                                    sql.Identifier(ns, child))
+
+    def keys_first(cons):
+        return sorted((c for c in cons if c.kind in _KIND_ORDER), key=lambda c: (_KIND_ORDER[c.kind], c.name))
 
     tables = list(schema.tables.values())
+    # A partitioned table's key or index is made like pg_dump does (decision 72): on the root ONLY, then on
+    # each partition under ITS recorded name, then ATTACHed to the parent's, deepest partitions first.
     for t in tables:                                  # 1. primary keys, unique, exclusion
-        for c in sorted((c for c in t.constraints if c.kind in _KIND_ORDER), key=lambda c: (_KIND_ORDER[c.kind], c.name)):
-            out.append(add(t.name, c.name, c.definition))
+        for c in keys_first(t.constraints):
+            out.append(add(t.name, c.name, c.definition, only=t.partition_by is not None))
+        for p in t.partitions:
+            out += [add(p.name, name, d, only=True) for kind, _, name, d in p.attached if kind == "key"]
+            out += [add(p.name, c.name, c.definition, only=True) for c in keys_first(p.constraints)]
+        for p in reversed(t.partitions):
+            out += [attach(parent, name) for kind, parent, name, _ in p.attached if kind == "key"]
     for t in tables:                                  # 2. other indexes
         for i in t.indexes:
             out.append(sql.SQL(i.definition))
-    for t in tables:                                  # 3. CHECK constraints
+        for p in t.partitions:
+            out += [sql.SQL(d) for kind, _, _, d in p.attached if kind == "index"]
+            out += [sql.SQL(i.definition) for i in p.indexes]
+        for p in reversed(t.partitions):
+            out += [attach(parent, name) for kind, parent, name, _ in p.attached if kind == "index"]
+    for t in tables:                                  # 3. CHECK constraints (a root's reach every partition)
         for c in t.constraints:
             if c.kind == "c":
                 out.append(add(t.name, c.name, c.definition))
-    for t in tables:                                  # 4. foreign keys: every referenced key exists by now
-        for c in t.constraints:
-            if c.kind == "f":
-                out.append(add(t.name, c.name, c.definition))
+        for p in t.partitions:
+            out += [add(p.name, c.name, c.definition, only=True) for c in p.constraints if c.kind == "c"]
+    out += foreign_key_statements(schema)             # 4. foreign keys: every referenced key exists by now
     if objects:
         # 5. views, materialized views (empty for now) and BEGIN ATOMIC functions, dependencies first.
         #    AFTER the keys: a view may rely on a primary key (SELECT id, name ... GROUP BY id is only
@@ -239,4 +279,17 @@ def late_objects(schema: Schema) -> list[sql.Composable]:
     row-level security, policies, triggers (they never fire on loaded rows) and comments."""
     out = [sql.SQL(s) for o in ordered(schema.objects, "after tables") for s in o.refresh]
     out += [sql.SQL(s) for o in ordered(schema.objects, "after data") for s in o.create]
+    return out
+
+
+def foreign_key_statements(schema: Schema) -> list[sql.Composable]:
+    """Every foreign key: the tables' own, then those of single partitions (decision 72)."""
+    ns = schema.name
+    out: list[sql.Composable] = []
+    for t in schema.tables.values():
+        targets = [(t.name, c) for c in t.constraints if c.kind == "f"]
+        targets += [(p.name, c) for p in t.partitions for c in p.constraints if c.kind == "f"]
+        for table, c in targets:
+            out.append(sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} ").format(
+                sql.Identifier(ns, table), sql.Identifier(c.name)) + sql.SQL(c.definition))
     return out

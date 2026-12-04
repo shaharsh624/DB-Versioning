@@ -25,7 +25,9 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pgv.postgres.objects import KINDS
-from pgv.postgres.schema import Column, Extension, GeneratedColumn, Schema, Table, order_extensions
+from pgv.postgres.schema import (
+    Column, Extension, GeneratedColumn, Partition, Schema, Table, order_extensions, order_partitions,
+)
 
 T = TypeVar("T")
 _ABSENT: Any = None
@@ -51,6 +53,8 @@ def _describe(v: object) -> str:
         return f"{v.type} GENERATED ALWAYS AS ({v.expression}) {v.kind.upper()}{' NOT NULL' if v.not_null else ''}"
     if isinstance(v, Extension):
         return f"version {v.version} in schema {v.schema}"
+    if isinstance(v, Partition):
+        return f"of {v.parent} {v.bound}" + (f" PARTITION BY {v.partition_by}" if v.partition_by else "")
     for attr in ("definition", "labels"):
         if hasattr(v, attr):
             return str(getattr(v, attr))
@@ -100,6 +104,12 @@ def _merge_table(b: Table, o: Table, t: Table, conflicts: list[SchemaConflict]) 
     def gen(tb: Table) -> dict[str, GeneratedColumn]:
         return {g.name: replace(g, position=0) for g in tb.generated}
     gens = _merge_keyed(gen(b), gen(o), gen(t), "generated column", f"{name}.", conflicts)
+    # decision 72: the partitioning rule as one value, each partition as a whole object, by name
+    partition_by, clash = _three_way(b.partition_by, o.partition_by, t.partition_by)
+    if clash:
+        conflicts.append(SchemaConflict("partitioning", name, f"ours: {o.partition_by}; theirs: {t.partition_by}"))
+    parts = _merge_keyed({p.name: p for p in b.partitions}, {p.name: p for p in o.partitions},
+                         {p.name: p for p in t.partitions}, "partition", f"{name}.", conflicts)
     if len(conflicts) > before:
         return None
     if set(cols) & set(gens):
@@ -113,8 +123,14 @@ def _merge_table(b: Table, o: Table, t: Table, conflicts: list[SchemaConflict]) 
     if not set(pk) <= set(cols):
         conflicts.append(SchemaConflict("primary key", name, f"the merged table lacks a column of its key {pk!r}"))
         return None
+    tree = order_partitions(name, parts.values()) if partition_by is not None else ()
+    if len(tree) != len(parts) or (parts and partition_by is None):
+        orphans = sorted(set(parts) - {p.name for p in tree})
+        conflicts.append(SchemaConflict("partition", name, f"{orphans or sorted(parts)}: their parent is gone, or is "
+                                                           f"no longer partitioned, in the merged schema"))
+        return None
     return Table(name, (), pk, tuple(cons[k] for k in sorted(cons)), tuple(idx[k] for k in sorted(idx)),
-                 source).with_column_order([merged[n] for n in order])
+                 source, (), partition_by, tree).with_column_order([merged[n] for n in order])
 
 
 def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | None, list[SchemaConflict]]:

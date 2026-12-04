@@ -83,6 +83,10 @@ def _table_changes(a: Table, b: Table, out: list[SchemaChange]) -> None:
            else f"{x.definition} -> {y.definition}")
     _keyed({i.name: i for i in a.indexes}, {i.name: i for i in b.indexes}, "index", f"{t}.", out,
            lambda x, y: "" if x.definition == y.definition else f"{x.definition} -> {y.definition}")
+    if a.partition_by != b.partition_by:              # decision 72
+        out.append(SchemaChange("partitioning", t, "changed", f"{a.partition_by or 'none'} -> {b.partition_by or 'none'}"))
+    _keyed({p.name: p for p in a.partitions}, {p.name: p for p in b.partitions}, "partition", f"{t}.", out,
+           lambda x, y: "; ".join(_field_changes(x, y)))
 
 
 def _domain_text(d) -> str:

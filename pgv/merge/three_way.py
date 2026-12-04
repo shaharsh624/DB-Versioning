@@ -288,7 +288,8 @@ def foreign_keys(schema: Schema) -> dict[str, list[FK]]:
     for t in schema.tables.values():
         fks: list[FK] = []
         used: set[str] = set()
-        for c in t.constraints:
+        # decision 72: a foreign key that every partition has counts as the table's own
+        for c in t.constraints + t.partition_foreign_keys():
             if c.kind != "f":
                 continue
             m = _FK_RE.match(c.definition)

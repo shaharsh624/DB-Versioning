@@ -6,7 +6,9 @@ docs/PHASE1_SPEC.md (built: commit/restore/verify + CLI), docs/PHASE2_SPEC.md (b
 working databases), docs/PHASE3_SPEC.md (built: three-way merge), docs/PHASE4_SPEC.md (4a built: gc, doctor, capture
 controls), docs/PHASE4CDE_SPEC.md (built: keys, types, schema objects, identity tracking, remotes; S3 untested),
 docs/PHASE4F_SPEC.md (built: speed-ups, encrypted remotes, keyless tables, more objects), docs/PHASE5_SPEC.md
-(built: team server, web UI in web/, merge requests, conflict resolution, CI; docs/CLI_JSON.md).
+(built: team server, web UI in web/, merge requests, conflict resolution, CI; docs/CLI_JSON.md),
+docs/PHASE6_SPEC.md (built 6a-6c: grouped refusals, test matrix, extensions, partitioned tables; 6d = Pagila
+trial, docs/TRIAL_PAGILA.md). Both PostgreSQL versions: `scripts/test_matrix.ps1` (16 on 55432, 18 on 55433).
 
 ## Rules (from the user; non-negotiable)
 * Work incrementally, phase by phase. Explain what/why before building; stop for approval at gates.

@@ -54,6 +54,12 @@ def schema_fingerprint(dsn: str, schema: str = "public") -> dict[str, list]:
             # Phase 6b: which extensions exist, at which version, where (the whole database, not one schema)
             "extensions": q("""SELECT extname, extversion, extnamespace::regnamespace::text FROM pg_extension
                                WHERE %(s)s::text IS NOT NULL ORDER BY 1"""),
+            # Phase 6c: the partition tree, as PostgreSQL itself prints keys and bounds
+            "partitions": q("""SELECT c.relname, c.relkind::text, pg_get_partkeydef(c.oid), pg_get_expr(c.relpartbound, c.oid),
+                                      (SELECT p.relname FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent
+                                        WHERE i.inhrelid = c.oid)
+                               FROM pg_class c WHERE c.relnamespace = %(s)s::regnamespace
+                                AND (c.relkind = 'p' OR c.relispartition) ORDER BY 1"""),
         }
 
 
