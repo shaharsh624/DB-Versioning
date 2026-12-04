@@ -260,10 +260,31 @@ def capture_objects(conn: psycopg.Connection, ns: int, schema: str, domains: set
                 problems.append(f"{what} {sig} has a SQL-standard body (BEGIN ATOMIC) and is used by a table, "
                                 f"index or domain: not supported (write it with a quoted body, AS $$ ... $$)")
                 continue
-        phase = "after tables" if atomic else ("before tables" if uses_domain else "first")
+        # Pagila trial T13: a signature that uses a table's or view's ROW TYPE (RETURNS SETOF customer) can
+        # only be created once that relation exists, so such a function comes after the tables
+        row_types = tuple(sorted({keys[("pg_class", r)] for (r,) in conn.execute("""
+            SELECT DISTINCT c.oid FROM pg_depend d
+            JOIN pg_type t ON t.oid = d.refobjid
+            LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
+            JOIN pg_class c ON c.oid = coalesce(nullif(et.typrelid, 0), t.typrelid)
+            WHERE d.classid = 'pg_proc'::regclass AND d.objid = %s AND d.refclassid = 'pg_type'::regclass
+              AND c.relnamespace = %s AND c.relkind IN ('r', 'p', 'v', 'm')""", (oid, ns))
+            if ("pg_class", r) in keys}))
+        if row_types and not atomic:
+            used = conn.execute("""
+                SELECT count(*) FROM pg_depend d WHERE d.refclassid = 'pg_proc'::regclass AND d.refobjid = %s
+                  AND d.classid IN ('pg_attrdef'::regclass, 'pg_constraint'::regclass, 'pg_class'::regclass,
+                                    'pg_type'::regclass)""", (oid,)).fetchone()[0]
+            if used:
+                problems.append(f"{what} {sig} uses the row type of {', '.join(row_types)} and is itself used by a "
+                                f"table, index or domain: pgv cannot order that (the table needs the function and "
+                                f"the function needs the table): not supported")
+                continue
+        phase = "after tables" if atomic or row_types else ("before tables" if uses_domain else "first")
+        deps = deps_of("pg_proc", oid) if atomic else ()
         objs.append(SchemaObject("function", sig, phase, (definition,),
                                  (f"DROP {'PROCEDURE' if kind == 'p' else 'FUNCTION'} {sig}",),
-                                 deps_of("pg_proc", oid) if atomic else ()))
+                                 tuple(sorted(set(deps) | set(row_types)))))
 
     # views and materialized views
     for oid, name, kind, definition, options, populated, has_default in conn.execute("""

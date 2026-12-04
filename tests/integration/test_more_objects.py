@@ -124,3 +124,57 @@ def test_the_same_type_changed_differently_is_a_conflict(ws):
     with pytest.raises(MergeConflictsError) as exc:
         merge_into(ws, "main", "feature", author="t")
     assert [(c.what, c.name) for c in exc.value.conflicts] == [("type", "extra")]
+
+
+# Pagila trial T13: Pagila's rewards_report() RETURNS SETOF customer.  A function whose signature uses a
+# table's or a view's row type can only be created after that relation, while other functions are created
+# before the tables (a DEFAULT or CHECK may call them).
+ROW_TYPE_FUNCTIONS = r"""
+CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, active bool NOT NULL DEFAULT true);
+INSERT INTO customer SELECT i, 'c' || i, i % 3 <> 0 FROM generate_series(1, 30) i;
+CREATE VIEW regular AS SELECT id, name FROM customer WHERE active;
+CREATE FUNCTION rewards(min_id int) RETURNS SETOF customer LANGUAGE plpgsql AS $$
+BEGIN RETURN QUERY SELECT * FROM customer WHERE id >= min_id ORDER BY id; END $$;
+CREATE FUNCTION regulars() RETURNS SETOF regular LANGUAGE sql STABLE AS $$ SELECT * FROM regular ORDER BY id $$;
+CREATE FUNCTION names(cs customer[]) RETURNS text LANGUAGE sql IMMUTABLE AS
+  $$ SELECT string_agg(c.name, ',' ORDER BY c.id) FROM unnest(cs) c $$;
+CREATE FUNCTION shout(c customer) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT upper(c.name) $$;
+CREATE VIEW loud AS SELECT id, shout(c) FROM customer c;
+"""
+ROW_TYPE_QUERIES = [
+    "SELECT * FROM rewards(28)",
+    "SELECT count(*) FROM regulars()",
+    "SELECT names(array_agg(c)) FROM customer c WHERE id < 4",
+    "SELECT * FROM loud WHERE id = 7",
+]
+
+
+def test_functions_using_a_table_or_view_row_type_restore_after_the_relation(create_database, tmp_path):
+    store = LocalObjectStore(tmp_path / "objects")
+    src = create_database("pgv_rowtype")
+    run(src, ROW_TYPE_FUNCTIONS)
+    r1 = take(src, store)
+    phases = {k: o.phase for k, o in r1.schema.objects.items() if o.kind == "function"}
+    assert phases["function:rewards(integer)"] == phases["function:regulars()"] == "after tables"
+    assert r1.schema.objects["function:regulars()"].depends == ("view:regular",)
+    c1 = publish(store, r1)
+    target = create_database("pgv_rowtype_t")
+    with connect(target) as c:
+        restore(store, c1, c)
+    assert full_state(target) == full_state(src)
+    assert answers(target, ROW_TYPE_QUERIES) == answers(src, ROW_TYPE_QUERIES)
+    assert verify_commit(store, c1).ok
+
+
+def test_a_function_on_a_row_type_that_its_own_table_uses_is_refused(create_database):
+    from pgv.errors import UnsupportedSchemaError
+    from pgv.postgres.schema import capture_schema
+    with connect(create_database("pgv_rowtype_no")) as c:
+        c.execute("CREATE TABLE t (id int PRIMARY KEY, n int); CREATE FUNCTION ok(r t) RETURNS bool "
+                  "LANGUAGE sql IMMUTABLE AS $$ SELECT r.n IS NULL OR r.n > 0 $$; "
+                  "ALTER TABLE t ADD CONSTRAINT positive CHECK (ok(t))")
+        c.commit()
+        with pytest.raises(UnsupportedSchemaError) as exc:
+            capture_schema(c)
+    assert any("uses the row type of table:t and is itself used by a table" in p for p in exc.value.problems), \
+        exc.value.problems

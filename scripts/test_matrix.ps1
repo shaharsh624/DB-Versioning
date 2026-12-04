@@ -29,6 +29,9 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Py = Join-Path $Root ".venv\Scripts\python.exe"
+# full output of every run is kept here, so a failure can be read without running everything again
+$LogDir = Join-Path $env:TEMP "pgv-test-matrix"
+New-Item -ItemType Directory -Force $LogDir | Out-Null
 
 $Servers = @(
     @{ Major = "16"; Container = "pgv-test";  Port = 55432; Super = "pgv:pgv" },
@@ -59,7 +62,7 @@ try {
         $version = & $Py -c "import psycopg,os; print(psycopg.connect(os.environ['PGV_TEST_DSN']).execute('SHOW server_version').fetchone()[0])"
 
         Write-Host "`n=== PostgreSQL $version (port $($s.Port)): test suite ===" -ForegroundColor Cyan
-        $args_ = @("-m", "pytest", "-q", "-p", "no:cacheprovider")
+        $args_ = @("-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider")
         if ($SkipBrowser) { $args_ += "--ignore=tests/integration/test_web_e2e.py" }
         if ($PytestArgs) { $args_ += $PytestArgs.Split(" ", [StringSplitOptions]::RemoveEmptyEntries) }
         Push-Location $Root
@@ -67,17 +70,21 @@ try {
             & $Py @args_ 2>&1 | Tee-Object -Variable lines | ForEach-Object { $_ }
             $testsCode = $LASTEXITCODE
             $testsLine = ($lines | Where-Object { "$_" -match '(passed|failed|error)' } | Select-Object -Last 1)
+            $lines | Out-File (Join-Path $LogDir "pytest-$($s.Major).log") -Encoding utf8
+            $bad = @($lines | Where-Object { "$_" -match '^(FAILED|ERROR) ' })
             $mutCode = $null; $mutLine = "skipped"
             if (-not $SkipMutations) {
                 Write-Host "`n=== PostgreSQL $version : planted bugs ===" -ForegroundColor Cyan
                 & $Py scripts/mutation_check.py 2>&1 | Tee-Object -Variable mlines | ForEach-Object { $_ }
                 $mutCode = $LASTEXITCODE
                 $mutLine = ($mlines | Select-Object -Last 1)
+                $mlines | Out-File (Join-Path $LogDir "mutants-$($s.Major).log") -Encoding utf8
+                $bad += @($mlines | Where-Object { "$_" -match '^(MISSED|SETUP ERROR)' })
             }
         } finally { Pop-Location }
         $results += [pscustomobject]@{
             Server = "PostgreSQL $version"; Tests = "$testsLine".Trim(); TestsOk = ($testsCode -eq 0)
-            Mutants = "$mutLine".Trim(); MutantsOk = ($SkipMutations -or $mutCode -eq 0)
+            Mutants = "$mutLine".Trim(); MutantsOk = ($SkipMutations -or $mutCode -eq 0); Bad = $bad
         }
     }
 } finally {
@@ -88,6 +95,8 @@ Write-Host "`n=== Summary ===" -ForegroundColor Cyan
 foreach ($r in $results) {
     $mark = if ($r.TestsOk -and $r.MutantsOk) { "OK  " } else { "FAIL" }
     Write-Host "$mark $($r.Server)`n     tests:   $($r.Tests)`n     planted: $($r.Mutants)"
+    foreach ($b in $r.Bad) { Write-Host "       $b" }
 }
+Write-Host "Full logs: $LogDir"
 if ($results | Where-Object { -not ($_.TestsOk -and $_.MutantsOk) }) { exit 1 }
 exit 0

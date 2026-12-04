@@ -178,7 +178,7 @@ def test_null_and_empty_string_and_backslash_n_are_all_different(create_database
 
 
 @pytest.mark.parametrize("ddl, column", [
-    ("doc tsvector", "doc"),
+    ("doc pg_lsn", "doc"),          # tsvector is supported since decision 70
     ("v point", "v"),
     ("v int GENERATED ALWAYS AS (id * 2) STORED", "v"),
 ])
