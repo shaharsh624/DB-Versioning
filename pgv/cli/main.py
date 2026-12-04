@@ -43,6 +43,7 @@ from pgv.core.worktrees import Workspace
 from pgv.merge.merger import MergeConflictsError, merge_into
 from pgv.errors import (
     ChunkFormatError, DataIntegrityError, ManifestFormatError, ObjectCorruptError, ObjectNotFoundError, PgvError,
+    UnsupportedSchemaError,
 )
 from pgv.postgres.connection import connect, mask_dsn
 from pgv.storage.lazy import LazyObjectStore
@@ -84,7 +85,9 @@ def _guard(fn: Callable[[], T]) -> T:
         # psycopg messages never contain the password; they can name host and user.
         code = exit_code_for(exc)
         if state.json:
-            _json({"error": str(exc), "error_type": type(exc).__name__, "exit_code": code})
+            _json({"error": str(exc), "error_type": type(exc).__name__, "exit_code": code,
+                   # a refusal: every problem one by one (the message groups repeats, Pagila trial T8)
+                   **({"problems": exc.problems} if isinstance(exc, UnsupportedSchemaError) else {})})
         else:
             typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code) from None

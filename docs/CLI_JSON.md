@@ -15,7 +15,9 @@ be added in later versions, existing ones keep their meaning.
 
 ## Documents
 
-**Any error** (exit 1 or 2): `{"error": "...", "error_type": "RepositoryError", "exit_code": 1}`
+**Any error** (exit 1 or 2): `{"error": "...", "error_type": "RepositoryError", "exit_code": 1}`. A refusal
+(`error_type` `UnsupportedSchemaError`) also has `problems`: every problem one by one (the `error` text folds
+problems with the same reason into one line).
 
 **`status`**: `branch`, `database`, `base`, `head`, `behind` (the branch is ahead of this database), `clean`,
 `schema_changed`, `tables_added`, `tables_removed`, `tables` (`{"public.t": {"inserted", "updated", "deleted"}}`),

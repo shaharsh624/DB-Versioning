@@ -1047,6 +1047,26 @@ MUTANTS += [
      '',
      GEN_TEST + 'test_schema_diff_reports_formula_changes_and_new_generated_columns'),
 ]
+# Phase 6a: grouped refusals (Pagila trial T8)
+ERR_TEST = 'tests/unit/test_errors.py::'
+MUTANTS += [
+    ('6a: repeats not grouped', 'pgv/errors.py',
+     '        lines = group_problems(self.problems)',
+     '        lines = self.problems',
+     ERR_TEST + 'test_the_error_keeps_every_problem_and_says_how_many_distinct_lines'),
+    ('6a: the count of hidden subjects is wrong', 'pgv/errors.py',
+     'f" ... ({len(subjects) - GROUP_SHOWN} more)"',
+     'f" ... ({len(subjects)} more)"',
+     ERR_TEST + 'test_problems_with_the_same_reason_fold_into_one_line_with_a_count'),
+    ('6a: a single problem loses its subject', 'pgv/errors.py',
+     "out.append(subjects[0] + \": \" + reason if subjects[0] != reason else reason)",
+     "out.append(reason)",
+     ERR_TEST + 'test_a_small_group_lists_every_subject_and_a_single_problem_keeps_its_exact_text'),
+    ('6a: --json drops the full problem list', 'pgv/cli/main.py',
+     '**({"problems": exc.problems} if isinstance(exc, UnsupportedSchemaError) else {})',
+     '**({})',
+     'tests/integration/test_cli_json.py::test_a_refusal_lists_every_problem_in_json_and_groups_them_in_text'),
+]
 # Only a server OLDER than 18 can show this refusal.
 OLD_SERVER_MUTANTS = [
     ('t6: a VIRTUAL column not refused on an older server', 'pgv/postgres/ddl.py',

@@ -389,7 +389,7 @@ def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) ->
             continue
         what = {"r": "table", "S": "sequence", "i": "index"}[kind]
         if persistence == "u":
-            problems.append(f"{what} {name}: UNLOGGED {what}s are not supported")
+            problems.append(f"{what} {name}: UNLOGGED {what}{'es' if what == 'index' else 's'} are not supported")
         if persistence == "t":
             problems.append(f"{what} {name}: temporary objects cannot be versioned")
         if is_partition or inherits:

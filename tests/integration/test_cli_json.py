@@ -101,3 +101,13 @@ def test_damaged_data_exits_2(tmp_path, env):
 @pytest.fixture(autouse=True)
 def _no_progress_noise(monkeypatch):
     monkeypatch.setenv("NO_COLOR", "1")
+
+
+def test_a_refusal_lists_every_problem_in_json_and_groups_them_in_text(tmp_path, env):
+    run_sql(env[cfgmod.ENV_SOURCE], "".join(f"CREATE UNLOGGED TABLE u{i} (id int PRIMARY KEY);" for i in range(6)))
+    err = j(tmp_path, env, "init", "--name", "refused", code=1)
+    assert err["error_type"] == "UnsupportedSchemaError" and len(err["problems"]) == 12
+    assert err["problems"][0] == "index u0_pkey: UNLOGGED indexes are not supported"
+    assert "6 x UNLOGGED tables are not supported: table u0, table u1, table u2 ... (3 more)" in err["error"]
+    text = pgv(tmp_path, env, "init", "--name", "refused")
+    assert text.exit_code == 1 and "table u5" not in text.output and "(12 problem(s), 2 distinct)" in text.output
