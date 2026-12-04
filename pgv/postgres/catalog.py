@@ -17,6 +17,7 @@ class ColumnInfo:
     elem_type_kind: str | None
     not_null: bool
     is_generated: bool
+    type_extension: str | None = None   # the extension that created the (element) type, if any (decision 71)
 
 
 _COLUMNS_SQL = """
@@ -24,7 +25,10 @@ SELECT a.attname,
        format_type(a.atttypid, a.atttypmod),
        t.typname, t.typtype, (t.typcategory = 'A'),
        et.typname, et.typtype,
-       a.attnotnull, (a.attgenerated <> '')
+       a.attnotnull, (a.attgenerated <> ''),
+       (SELECT x.extname FROM pg_depend e JOIN pg_extension x ON x.oid = e.refobjid
+        WHERE e.classid = 'pg_type'::regclass AND e.objid = coalesce(et.oid, t.oid)
+          AND e.refclassid = 'pg_extension'::regclass AND e.deptype = 'e')
 FROM pg_attribute a
 JOIN pg_class c      ON c.oid = a.attrelid
 JOIN pg_namespace n  ON n.oid = c.relnamespace

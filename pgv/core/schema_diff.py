@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 from pgv.postgres.objects import KINDS
-from pgv.postgres.schema import Column, Schema, Sequence, Table
+from pgv.postgres.schema import Column, GeneratedColumn, Schema, Sequence, Table
 
 RENAME_NOTE = ("renames cannot be detected from two snapshots: a renamed table or column "
                "appears as removed + added")
@@ -58,11 +58,18 @@ def _col_detail(a: Column, b: Column) -> str:
     return "; ".join(_field_changes(a, b))
 
 
+def _generated_detail(a: GeneratedColumn, b: GeneratedColumn) -> str:
+    return "; ".join(_field_changes(a, b, skip=("name", "position")))     # a move shows as a column-order change
+
+
 def _table_changes(a: Table, b: Table, out: list[SchemaChange]) -> None:
     t = a.name
     _keyed({c.name: c for c in a.columns}, {c.name: c for c in b.columns}, "column", f"{t}.", out, _col_detail)
-    common_a = [c.name for c in a.columns if c.name in {x.name for x in b.columns}]
-    common_b = [c.name for c in b.columns if c.name in {x.name for x in a.columns}]
+    _keyed({g.name: g for g in a.generated}, {g.name: g for g in b.generated}, "generated column", f"{t}.", out,
+           _generated_detail)
+    names_a, names_b = [c.name for c in a.column_order()], [c.name for c in b.column_order()]
+    common_a = [n for n in names_a if n in set(names_b)]
+    common_b = [n for n in names_b if n in set(names_a)]
     if common_a != common_b:
         out.append(SchemaChange("column order", t, "changed", f"{common_a} -> {common_b}"))
     if a.pk != b.pk:
@@ -76,6 +83,10 @@ def _table_changes(a: Table, b: Table, out: list[SchemaChange]) -> None:
            else f"{x.definition} -> {y.definition}")
     _keyed({i.name: i for i in a.indexes}, {i.name: i for i in b.indexes}, "index", f"{t}.", out,
            lambda x, y: "" if x.definition == y.definition else f"{x.definition} -> {y.definition}")
+    if a.partition_by != b.partition_by:              # decision 72
+        out.append(SchemaChange("partitioning", t, "changed", f"{a.partition_by or 'none'} -> {b.partition_by or 'none'}"))
+    _keyed({p.name: p for p in a.partitions}, {p.name: p for p in b.partitions}, "partition", f"{t}.", out,
+           lambda x, y: "; ".join(_field_changes(x, y)))
 
 
 def _domain_text(d) -> str:
@@ -88,6 +99,8 @@ def schema_diff(old: Schema, new: Schema) -> list[SchemaChange]:
     out: list[SchemaChange] = []
     if old.name != new.name:
         out.append(SchemaChange("schema", old.name, "changed", f"name {old.name!r} -> {new.name!r}"))
+    _keyed(old.extensions, new.extensions, "extension", "", out,       # decision 71
+           lambda a, b: "; ".join(_field_changes(a, b)))
     _keyed(old.enums, new.enums, "enum", "", out,
            lambda a, b: "" if a == b else f"labels {list(a)} -> {list(b)}")
     _keyed(old.domains, new.domains, "domain", "", out,

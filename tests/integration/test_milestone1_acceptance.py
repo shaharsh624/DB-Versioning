@@ -388,7 +388,7 @@ def test_6a_restore_refuses_a_non_empty_target(repo, source, create_database):
 def test_6b_unsupported_database_is_refused_and_init_leaves_nothing(meta, store, create_database):
     bad = create_database("pgv_bad")
     run(bad, "CREATE TABLE ok (id int PRIMARY KEY); CREATE TABLE nokey (a int); "
-             "CREATE TABLE m (id int PRIMARY KEY, doc tsvector); CREATE TYPE pair AS (a int, b point)")
+             "CREATE TABLE m (id int PRIMARY KEY, doc pg_lsn); CREATE TYPE pair AS (a int, b point)")
     with pytest.raises(UnsupportedSchemaError) as exc:
         Repository.init(meta, store, "bad", bad)
     assert len(exc.value.problems) == 3

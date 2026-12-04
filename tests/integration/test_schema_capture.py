@@ -214,22 +214,23 @@ REFUSED = [
     ("CREATE DOMAIN dv AS int; ALTER DOMAIN dv ADD CONSTRAINT pos CHECK (VALUE > 0) NOT VALID", "NOT VALID"),
     ('CREATE DOMAIN dc AS text COLLATE "C"', "domain dc: a non-default collation"),
     ("CREATE TYPE pair AS (a int, b point)", "composite type pair: field(s) b point"),
-    ("CREATE TYPE r AS RANGE (subtype = tsvector)", "range type r: its subtype"),
-    ("CREATE TYPE r AS RANGE (subtype = tsvector); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),
+    ("CREATE TYPE r AS RANGE (subtype = pg_lsn)", "range type r: its subtype"),
+    ("CREATE TYPE r AS RANGE (subtype = pg_lsn); CREATE TABLE t (id int PRIMARY KEY, x r)", "range type r"),
     ("CREATE TYPE pair AS (a int, b point); CREATE TABLE t (id int PRIMARY KEY, p pair)", "composite type pair"),
     ("CREATE TABLE t (id int PRIMARY KEY); CREATE RULE nope AS ON DELETE TO t DO INSTEAD NOTHING", "rule nope"),
-    ("CREATE TABLE t (id int, PRIMARY KEY (id)) PARTITION BY RANGE (id)", "partitioned table"),
-    ("CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (x int) INHERITS (p)", "partitioning/inheritance"),
+    # decision 72: declarative partitioning is versioned (tests/integration/test_partitions.py)
+    ("CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE c (x int) INHERITS (p)", "table inheritance (INHERITS)"),
     ("CREATE UNLOGGED TABLE t (id int PRIMARY KEY)", "UNLOGGED"),
     ("CREATE TABLE t (id int PRIMARY KEY) WITH (fillfactor = 70)", "storage parameters"),
-    ("CREATE TABLE t (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2) STORED)", "generated columns"),
+    ("CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED PRIMARY KEY)",       # decision 70
+     "primary key uses generated column"),
     ('CREATE TABLE t (id int PRIMARY KEY, s text COLLATE "C")', "non-default collation"),
     ("CREATE TABLE t (id int PRIMARY KEY, s text); ALTER TABLE t ALTER COLUMN s SET STORAGE EXTERNAL", "STORAGE"),
     ("CREATE TABLE t (id int PRIMARY KEY, s text); ALTER TABLE t ALTER COLUMN s SET (n_distinct = 5)", "column options"),
     ("CREATE TABLE t (id int PRIMARY KEY, n int); ALTER TABLE t ADD CHECK (n > 0) NOT VALID", "NOT VALID"),
     ("CREATE SCHEMA other; CREATE TABLE other.p (id int PRIMARY KEY);"
      "CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES other.p)", "references p in another schema"),
-    ("CREATE TABLE t (id int PRIMARY KEY, v tsvector)", "type tsvector"),
+    ("CREATE TABLE t (id int PRIMARY KEY, v pg_lsn)", "type pg_lsn"),
     ("CREATE TABLE t (id int PRIMARY KEY, p point)", "type point"),
     ("CREATE SCHEMA other; CREATE TYPE other.e AS ENUM ('a'); CREATE TABLE t (id int PRIMARY KEY, e other.e)",
      "defined in another schema"),
@@ -237,7 +238,8 @@ REFUSED = [
      "depends on sequence other.s outside schema"),
     ("CREATE TABLE t (id int PRIMARY KEY, a int, b int); CREATE STATISTICS st ON a, b FROM t", "extended statistics"),
     ("CREATE COLLATION mycoll (provider = icu, locale = 'und')", "collation"),
-    ("CREATE EXTENSION pgcrypto", "extension pgcrypto"),
+    ("CREATE EXTENSION ltree; CREATE TABLE t (id int PRIMARY KEY, q lquery)",          # decision 71: an
+     "type lquery is not supported (it is a type of extension ltree"),                  # untested extension type
 ]
 
 
@@ -263,13 +265,13 @@ def test_invalid_index_is_refused(create_database):
 
 def test_every_problem_is_reported_at_once(create_database):
     with connect(create_database()) as c:
-        c.execute("CREATE TABLE a (x int); CREATE TABLE b (id int PRIMARY KEY, m tsvector);"
+        c.execute("CREATE TABLE a (x int); CREATE TABLE b (id int PRIMARY KEY, m pg_lsn);"
                   "CREATE TYPE pair AS (a int, b point)")
         c.commit()
         with pytest.raises(UnsupportedSchemaError) as exc:
             capture_schema(c)
     text = str(exc.value)
-    assert "table a: has no primary key" in text and "tsvector" in text and "composite type pair" in text
+    assert "table a: has no primary key" in text and "pg_lsn" in text and "composite type pair" in text
     assert len(exc.value.problems) == 3
 
 

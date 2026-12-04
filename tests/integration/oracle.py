@@ -40,7 +40,7 @@ def schema_fingerprint(dsn: str, schema: str = "public") -> dict[str, list]:
             "columns": q("""SELECT table_name, ordinal_position, column_name, data_type, udt_name,
                                    character_maximum_length, numeric_precision, numeric_scale, is_nullable,
                                    column_default, is_identity, identity_generation, identity_start,
-                                   identity_increment
+                                   identity_increment, is_generated, generation_expression
                             FROM information_schema.columns WHERE table_schema = %(s)s ORDER BY 1, 2"""),
             "constraints": q("""SELECT conrelid::regclass::text, conname, contype, pg_get_constraintdef(oid),
                                        condeferrable, condeferred
@@ -51,6 +51,15 @@ def schema_fingerprint(dsn: str, schema: str = "public") -> dict[str, list]:
             "enums": q("""SELECT t.typname, array_agg(e.enumlabel ORDER BY e.enumsortorder)::text
                           FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
                           WHERE t.typnamespace = %(s)s::regnamespace GROUP BY 1 ORDER BY 1"""),
+            # Phase 6b: which extensions exist, at which version, where (the whole database, not one schema)
+            "extensions": q("""SELECT extname, extversion, extnamespace::regnamespace::text FROM pg_extension
+                               WHERE %(s)s::text IS NOT NULL ORDER BY 1"""),
+            # Phase 6c: the partition tree, as PostgreSQL itself prints keys and bounds
+            "partitions": q("""SELECT c.relname, c.relkind::text, pg_get_partkeydef(c.oid), pg_get_expr(c.relpartbound, c.oid),
+                                      (SELECT p.relname FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent
+                                        WHERE i.inhrelid = c.oid)
+                               FROM pg_class c WHERE c.relnamespace = %(s)s::regnamespace
+                                AND (c.relkind = 'p' OR c.relispartition) ORDER BY 1"""),
         }
 
 

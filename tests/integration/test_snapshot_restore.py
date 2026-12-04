@@ -61,11 +61,23 @@ def take(dsn: str, store, parent: Manifest | None = None, **kw) -> SnapshotResul
         return snapshot(c, store, parent=parent, **kw)
 
 
+_MAJOR: list[int] = []
+
+
+def _test_server_major() -> int:
+    """The test server's PostgreSQL major version (the commits a real repository writes record it too)."""
+    if not _MAJOR:
+        from tests.conftest import ADMIN_DSN
+        with connect(ADMIN_DSN) as c:
+            _MAJOR.append(server_major(c))
+    return _MAJOR[0]
+
+
 def publish(store, result: SnapshotResult | Manifest, parents: tuple[str, ...] = ()) -> str:
     """What the repository will do: write manifest + commit objects (no metadata DB here)."""
     manifest = result.manifest if isinstance(result, SnapshotResult) else result
     m = store.put(ObjectKind.MANIFEST, encode_manifest(manifest)).hash
-    c = Commit(parents, m, "test", "tester", datetime.now(timezone.utc), 16)
+    c = Commit(parents, m, "test", "tester", datetime.now(timezone.utc), _test_server_major())
     return store.put(ObjectKind.COMMIT, encode_commit(c)).hash
 
 

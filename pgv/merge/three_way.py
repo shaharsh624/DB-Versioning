@@ -282,13 +282,15 @@ def foreign_keys(schema: Schema) -> dict[str, list[FK]]:
 
     Supported: a foreign key (one or several columns) that references the full primary key of a
     versioned table, in key order.  A column may belong to at most one foreign key.  For tables with
-    an integer key, the key column may not itself be a foreign key (it could be renumbered twice)."""
+    an integer key, the key column may be a foreign key only when the whole key is that one reference to
+    another table's integer key (decision 73): such a key follows the record it points at."""
     out: dict[str, list[FK]] = {}
     problems = []
     for t in schema.tables.values():
         fks: list[FK] = []
         used: set[str] = set()
-        for c in t.constraints:
+        # decision 72: a foreign key that every partition has counts as the table's own
+        for c in t.constraints + t.partition_foreign_keys():
             if c.kind != "f":
                 continue
             m = _FK_RE.match(c.definition)
@@ -304,9 +306,13 @@ def foreign_keys(schema: Schema) -> dict[str, list[FK]]:
                 problems.append(f"{t.name}.{c.name}: a column belongs to two foreign keys")
                 continue
             if t.key_kind == "int" and set(local) & set(t.pk):
-                problems.append(f"{t.name}.{c.name}: an integer primary key that is also a foreign key is not "
-                                f"supported")
-                continue
+                # decision 73 (Pagila trial T14): a key that IS one reference (film_embedding.film_id -> film)
+                # takes the referenced record's final number; it is never renumbered on its own
+                if tuple(local) != t.pk or ref_table == t.name or target.key_kind != "int":
+                    problems.append(f"{t.name}.{c.name}: an integer primary key that is also a foreign key is "
+                                    f"supported only when the whole key is one reference to another table's "
+                                    f"integer key")
+                    continue
             used |= set(local)
             fks.append(FK(local[0] if len(local) == 1 else ",".join(local), tuple(local),
                           schema.qualified(ref_table)))
@@ -436,6 +442,9 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
     plan = MergePlan(schema, ours.store)
     tbl = {schema.qualified(t.name): t for t in schema.tables.values()}
     kinds = {q: t.key_kind for q, t in tbl.items()}
+    # decision 73: tables whose integer key IS a reference (film_embedding.film_id -> film).  Such a key gets
+    # no number of its own: it is the final number of the record it points at, found like any reference.
+    follows = {q: fk for q in tbl for fk in fks[q] if kinds[q] == "int" and fk.columns == tbl[q].pk}
 
     def logical(table: str, side: str, row) -> Logical | None:
         """The row as the merge compares it: an integer key is left out (it may be renumbered) and
@@ -507,7 +516,7 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
             if o_row is not None:
                 ours_key[q][u] = o_row[0]
                 bk, ok_, tk = (b_row[0] if b_row else None), o_row[0], (t_row[0] if t_row else None)
-                if t.key_kind == "int" and bk is not None and tk is not None and tk != bk:
+                if t.key_kind == "int" and q not in follows and bk is not None and tk is not None and tk != bk:
                     # an integer key is not part of the compared row, so merge the KEY itself three ways.
                     # (Only identity tracking, decision 50, can tell that a record's key changed.)
                     if ok_ == bk:
@@ -538,7 +547,7 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
     # unique across ALL of them, so a collision is checked, and new numbers drawn, per group (decision 12).
     groups: dict[object, list[str]] = {}
     for q in decided:
-        if kinds[q] == "int":
+        if kinds[q] == "int" and q not in follows:        # a following key is placed in pass 3
             groups.setdefault(seq_of[q] or ("no sequence", q), []).append(q)
     for group, tables in groups.items():
         seq = seq_of[tables[0]]
@@ -588,6 +597,8 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
             return None
         if kinds[t] == "uuid":
             return str(ref.uuid).encode()
+        if t in follows and ref.uuid in decided.get(t, {}):
+            return _REALIZE                        # its key is whatever its own reference resolves to
         if kinds[t] == "int" and ref.uuid in final_key.get(t, {}):
             return final_key[t][ref.uuid]
         if kinds[t] == "hash" and ref.uuid in decided.get(t, {}):
@@ -635,7 +646,7 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
         row, _, _ = decided[q][u]
         t = tbl[q]
         fields: dict[str, Field | _Absent] = {}
-        if kinds[q] == "int":
+        if kinds[q] == "int" and q not in follows:        # a following key is written by its reference below
             fields[t.pk[0]] = str(final_key[q][u]).encode()
         fk_named = {fk.name: fk for fk in fks[q]}
         dangling = []
@@ -670,8 +681,11 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
                                                 "deletes", final_key.get(q, {}).get(u), None, tuple(dangling)))
             realized[(q, u)] = None
             return None
-        if kinds[q] == "int":
-            key: object = final_key[q][u]
+        if q in follows:
+            key: object = int(fields[t.pk[0]])                  # type: ignore[arg-type]
+            final_key.setdefault(q, {})[u] = key                # for whatever references this record
+        elif kinds[q] == "int":
+            key = final_key[q][u]
         else:
             parts = [fields.get(c, ABSENT) for c in t.pk]
             if any(p is ABSENT or p is None for p in parts):
@@ -685,7 +699,7 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
 
     for q, rows in decided.items():
         tp = plan.tables[q]
-        if kinds[q] == "int":
+        if kinds[q] == "int" and q not in follows:
             rows = {u: r for u, r in rows.items() if u in final_key[q]}
         seen: dict[object, UUID] = {}
         # a FIXED order (the result must never depend on chance): records new on theirs first, so a
@@ -698,8 +712,9 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
                 continue
             fields, key = r
             moved = u not in in_ours[q] or key != rows[u][2]          # new here, or its key changed
-            if kinds[q] == "hash" and moved:
-                # pgv cannot invent a natural key: the same key created on both branches is a conflict
+            if (kinds[q] == "hash" or q in follows) and moved:
+                # pgv cannot invent a natural key: the same key created on both branches is a conflict.
+                # Nor a following key (decision 73): two records for the same referenced record clash.
                 other = idx["ours"].uuid_at(q, key)
                 # (a record of ours that this merge itself moves away is left to the scratch database's
                 # duplicate-key check, which catches every remaining clash)
@@ -726,7 +741,9 @@ def _plan(base: Side, ours: Side, theirs: Side, schema: Schema, prefer, limit, r
                     else:
                         plan.conflicts.append(MergeConflict(
                             "key collision", q, u, f"key ({_show(key)}) was created on both branches by different "
-                            f"records; a natural key cannot be renumbered", None, None, tbl[q].pk))
+                            + (f"records for the same {follows[q].target} record; this key follows that record "
+                               f"and cannot be renumbered on its own" if q in follows
+                               else "records; a natural key cannot be renumbered"), None, None, tbl[q].pk))
                         continue
             seen[key] = u
             tp.rows.append((u, key, fields))

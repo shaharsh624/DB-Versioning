@@ -26,12 +26,13 @@ from psycopg import sql
 
 from pgv.merge.three_way import MergeConflict, MergePlan, _split_idents, foreign_keys
 from pgv.postgres.connection import ensure_pinned
-from pgv.postgres.ddl import post_data, pre_data
+from pgv.postgres.ddl import check_extension_members, post_data, pre_data, require_server_features
 from pgv.postgres.schema import pin_search_path
 
 MAX_REPORTED = 20          # per constraint: enough to act on, without flooding the screen
 
 _UNIQUE_RE = re.compile(r"^(?:UNIQUE|PRIMARY KEY)(?: NULLS NOT DISTINCT)? \((.+?)\)")
+_ATTACH_RE = re.compile(r'^ALTER TABLE "[^"]+"\."([^"]+)" ATTACH PARTITION')
 _CHECK_RE = re.compile(r"^CHECK \((.*)\)(?: NO INHERIT)?$", re.S)
 
 
@@ -45,14 +46,32 @@ def build(plan: MergePlan, conn: psycopg.Connection) -> list[MergeConflict]:
     conflicts: list[MergeConflict] = []
     try:
         with conn.transaction():
+            require_server_features(conn, schema)
             pin_search_path(conn, schema.name)
             for stmt in pre_data(schema):
-                conn.execute(stmt)
+                try:
+                    conn.execute(stmt)
+                except psycopg.errors.InvalidObjectDefinition as exc:
+                    # decision 72: partitions that each side added are fine alone but overlap together
+                    m = _ATTACH_RE.search(stmt.as_string(conn))
+                    conflicts.append(MergeConflict(
+                        "partition", f"{schema.name}.{m.group(1)}" if m else schema.name, None,
+                        f"the merged partitions do not fit together ({exc.sqlstate}: {exc.diag.message_primary}); "
+                        f"drop or change one of them on one branch"))
+                    raise _Abort() from None
+            check_extension_members(conn, schema)      # decision 71
             for q in plan.tables:
                 try:
                     with conn.transaction():   # a savepoint: a DOMAIN rule is checked while loading
                         _load(plan, q, conn)
                 except psycopg.errors.IntegrityError as exc:
+                    if exc.sqlstate == "23514" and exc.diag.constraint_name is None:
+                        # decision 72: a merged row that no partition accepts (no DEFAULT partition, and
+                        # its partition key falls outside every bound)
+                        conflicts.append(MergeConflict(
+                            "constraint", q, None, f"a merged row fits no partition of {q} "
+                            f"({exc.sqlstate}: {exc.diag.message_primary}); add a partition that covers it"))
+                        continue
                     conflicts.append(MergeConflict(
                         "constraint", q, None, f"domain rule {exc.diag.constraint_name or '?'} fails on the merged "
                         f"data ({exc.sqlstate}: {exc.diag.message_primary})"))

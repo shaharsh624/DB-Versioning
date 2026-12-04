@@ -40,7 +40,7 @@ from pgv.core import tracking
 from pgv.core.restorer import load_table, verify_loaded, load_commit
 from pgv.errors import RepositoryError
 from pgv.postgres.connection import ensure_pinned
-from pgv.postgres.ddl import post_data, pre_data
+from pgv.postgres.ddl import check_extension_members, post_data, pre_data, require_server_features
 from pgv.postgres.objects import ordered
 from pgv.postgres.schema import capture_schema, chosen_keys_of, encode_schema, pin_search_path
 from pgv.storage.object_store import ObjectStore
@@ -57,11 +57,18 @@ def _drop_keys_and_indexes(conn: psycopg.Connection, schema) -> bool:
         with conn.transaction():
             for t in schema.tables.values():
                 for c in t.constraints:
-                    if c.kind in ("p", "u", "x", "c"):
+                    if c.kind in ("p", "u", "x", "c"):      # on a partitioned table: its partitions' too
                         conn.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
                             sql.Identifier(ns, t.name), sql.Identifier(c.name)))
                 for i in t.indexes:
                     conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(ns, i.name)))
+                for p in t.partitions:                     # decision 72: a partition's own ones
+                    for c in p.constraints:
+                        if c.kind in ("p", "u", "x", "c"):
+                            conn.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
+                                sql.Identifier(ns, p.name), sql.Identifier(c.name)))
+                    for i in p.indexes:
+                        conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(ns, i.name)))
         return True
     except psycopg.errors.DependentObjectsStillExist:
         return False
@@ -85,6 +92,7 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
         with conn.transaction():
             conn.execute("SELECT set_config('lock_timeout', %s, true)", (lock_timeout,))
             tracking.suspend(conn)                  # pgv's own writes are not changes to track
+            require_server_features(conn, schema)   # before anything is dropped
             pin_search_path(conn, ns)
             known = {**(chosen_keys or {}), **chosen_keys_of(schema)}      # keys chosen for key-less tables
             current = capture_schema(conn, ns, chosen_keys=known).schema   # refuses unsupported objects
@@ -96,6 +104,8 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                     for stmt in o.drop:
                         conn.execute(stmt)
                 fks = [(t.name, c) for t in schema.tables.values() for c in t.constraints if c.kind == "f"]
+                fks += [(p.name, c) for t in schema.tables.values() for p in t.partitions  # decision 72
+                        for c in p.constraints if c.kind == "f"]
                 for table, c in fks:
                     conn.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
                         sql.Identifier(ns, table), sql.Identifier(c.name)))
@@ -151,8 +161,12 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 if current.enums:
                     conn.execute(sql.SQL("DROP TYPE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, e) for e in current.enums)))
+                for name in reversed(list(current.extensions)):    # decision 71: no longer used by the
+                    if name not in schema.extensions:              # commit (no CASCADE: anything still
+                        conn.execute(sql.SQL("DROP EXTENSION {}").format(sql.Identifier(name)))   # using it refuses)
                 for stmt in pre_data(schema):
                     conn.execute(stmt)
+                check_extension_members(conn, schema)      # decision 71
                 rows = sum(load_table(conn, store, schema, q, e) for q, e in manifest.tables.items())
                 for stmt in post_data(schema):
                     conn.execute(stmt)

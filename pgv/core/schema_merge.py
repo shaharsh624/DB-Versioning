@@ -21,11 +21,13 @@ a schema conflict too.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pgv.postgres.objects import KINDS
-from pgv.postgres.schema import Column, Schema, Table
+from pgv.postgres.schema import (
+    Column, Extension, GeneratedColumn, Partition, Schema, Table, order_extensions, order_partitions,
+)
 
 T = TypeVar("T")
 _ABSENT: Any = None
@@ -47,6 +49,12 @@ def _describe(v: object) -> str:
     if isinstance(v, Column):
         return f"{v.type}{' NOT NULL' if v.not_null else ''}{f' DEFAULT {v.default}' if v.default else ''}" \
                f"{f' IDENTITY {v.identity}' if v.identity else ''}"
+    if isinstance(v, GeneratedColumn):
+        return f"{v.type} GENERATED ALWAYS AS ({v.expression}) {v.kind.upper()}{' NOT NULL' if v.not_null else ''}"
+    if isinstance(v, Extension):
+        return f"version {v.version} in schema {v.schema}"
+    if isinstance(v, Partition):
+        return f"of {v.parent} {v.bound}" + (f" PARTITION BY {v.partition_by}" if v.partition_by else "")
     for attr in ("definition", "labels"):
         if hasattr(v, attr):
             return str(getattr(v, attr))
@@ -91,15 +99,38 @@ def _merge_table(b: Table, o: Table, t: Table, conflicts: list[SchemaConflict]) 
                         {c.name: c for c in t.constraints}, "constraint", f"{name}.", conflicts)
     idx = _merge_keyed({i.name: i for i in b.indexes}, {i.name: i for i in o.indexes},
                        {i.name: i for i in t.indexes}, "index", f"{name}.", conflicts)
+    # generated columns (decision 70): compared WITHOUT their position, which shifts whenever the other side
+    # adds or drops a column; the merged position comes from the column order below
+    def gen(tb: Table) -> dict[str, GeneratedColumn]:
+        return {g.name: replace(g, position=0) for g in tb.generated}
+    gens = _merge_keyed(gen(b), gen(o), gen(t), "generated column", f"{name}.", conflicts)
+    # decision 72: the partitioning rule as one value, each partition as a whole object, by name
+    partition_by, clash = _three_way(b.partition_by, o.partition_by, t.partition_by)
+    if clash:
+        conflicts.append(SchemaConflict("partitioning", name, f"ours: {o.partition_by}; theirs: {t.partition_by}"))
+    parts = _merge_keyed({p.name: p for p in b.partitions}, {p.name: p for p in o.partitions},
+                         {p.name: p for p in t.partitions}, "partition", f"{name}.", conflicts)
     if len(conflicts) > before:
         return None
-    order = [c.name for c in o.columns if c.name in cols] + \
-            [c.name for c in t.columns if c.name in cols and c.name not in {x.name for x in o.columns}]
+    if set(cols) & set(gens):
+        conflicts.append(SchemaConflict("column", name, f"{sorted(set(cols) & set(gens))} became a generated "
+                                                        f"column on one side and stayed a data column on the other"))
+        return None
+    merged = {**cols, **gens}
+    ours_order = [c.name for c in o.column_order()]
+    order = [n for n in ours_order if n in merged] + \
+            [c.name for c in t.column_order() if c.name in merged and c.name not in set(ours_order)]
     if not set(pk) <= set(cols):
         conflicts.append(SchemaConflict("primary key", name, f"the merged table lacks a column of its key {pk!r}"))
         return None
-    return Table(name, tuple(cols[c] for c in order), pk, tuple(cons[k] for k in sorted(cons)),
-                 tuple(idx[k] for k in sorted(idx)), source)
+    tree = order_partitions(name, parts.values()) if partition_by is not None else ()
+    if len(tree) != len(parts) or (parts and partition_by is None):
+        orphans = sorted(set(parts) - {p.name for p in tree})
+        conflicts.append(SchemaConflict("partition", name, f"{orphans or sorted(parts)}: their parent is gone, or is "
+                                                           f"no longer partitioned, in the merged schema"))
+        return None
+    return Table(name, (), pk, tuple(cons[k] for k in sorted(cons)), tuple(idx[k] for k in sorted(idx)),
+                 source, (), partition_by, tree).with_column_order([merged[n] for n in order])
 
 
 def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | None, list[SchemaConflict]]:
@@ -108,6 +139,8 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
     if not (base.name == ours.name == theirs.name):
         return None, [SchemaConflict("schema", ours.name, f"the three versions are of different schemas "
                                      f"({base.name!r}, {ours.name!r}, {theirs.name!r})")]
+    # decision 71: an extension is one item; both adding the same version is fine, different versions conflict
+    extensions = _merge_keyed(base.extensions, ours.extensions, theirs.extensions, "extension", "", conflicts)
     enums = _merge_keyed(base.enums, ours.enums, theirs.enums, "enum", "", conflicts)
     seqs = _merge_keyed(base.sequences, ours.sequences, theirs.sequences, "sequence", "", conflicts)
     domains = _merge_keyed(base.domains, ours.domains, theirs.domains, "domain", "", conflicts)
@@ -145,4 +178,5 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
     # creation order: ours' order, then theirs' additions (a domain is based on an EARLIER one)
     order = [n for n in ours.domains if n in domains] + [n for n in theirs.domains if n in domains
                                                            and n not in ours.domains]
-    return Schema(ours.name, enums, seqs, tables, {n: domains[n] for n in order}, dict(sorted(objects.items()))), []
+    return Schema(ours.name, enums, seqs, tables, {n: domains[n] for n in order}, dict(sorted(objects.items())),
+                  order_extensions(extensions)), []

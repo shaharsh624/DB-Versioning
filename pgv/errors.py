@@ -25,9 +25,35 @@ class UnsupportedSchemaError(PgvError):
     EVERY problem found, not just the first, so the user can fix them in one go."""
 
     def __init__(self, schema: str, problems: list[str]) -> None:
-        self.problems = list(problems)
-        super().__init__(f"schema {schema!r} cannot be versioned yet ({len(problems)} problem(s)):\n  - "
-                         + "\n  - ".join(problems))
+        self.problems = list(problems)                 # every problem, one by one (`--json` lists them all)
+        lines = group_problems(self.problems)
+        super().__init__(f"schema {schema!r} cannot be versioned yet ({len(problems)} problem(s)"
+                         + (f", {len(lines)} distinct" if len(lines) != len(problems) else "") + "):\n  - "
+                         + "\n  - ".join(lines))
+
+
+GROUP_SHOWN = 3
+
+
+def group_problems(problems: list[str]) -> list[str]:
+    """One line per REASON (Pagila trial T8): problems are written "<what>: <reason>", so problems that share
+    the reason are folded into one line with a count and the first few subjects:
+    "472 x column options are not supported: column a.x, column a.y, column b.z ... (469 more)".
+    A reason that occurs once keeps its problem's exact text.  Order: the order of each reason's first problem."""
+    groups: dict[str, list[str]] = {}
+    for p in problems:
+        subject, sep, reason = p.partition(": ")
+        key = reason if sep and reason else p
+        groups.setdefault(key, []).append(subject if sep and reason else p)
+    out = []
+    for reason, subjects in groups.items():
+        if len(subjects) == 1:
+            out.append(subjects[0] + ": " + reason if subjects[0] != reason else reason)
+            continue
+        shown = ", ".join(subjects[:GROUP_SHOWN])
+        more = f" ... ({len(subjects) - GROUP_SHOWN} more)" if len(subjects) > GROUP_SHOWN else ""
+        out.append(f"{len(subjects)} x {reason}: {shown}{more}")
+    return out
 
 
 class ChunkTooLargeError(PgvError):
