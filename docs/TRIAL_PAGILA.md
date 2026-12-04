@@ -10,6 +10,10 @@ trial (user, 2026-12-03): **collect findings, fix nothing yet; the user decides 
 * **Server:** Pagila now needs PostgreSQL 18 (a virtual generated column) and the pgvector extension, so it
   runs in its own container, `pgv-trial` (image `pgvector/pgvector:pg18`, PostgreSQL 18.7) on
   127.0.0.1:55433. The normal test container (`pgv-test`, PostgreSQL 16) is untouched.
+* **template1 on the trial server has pgvector** (installed 2026-12-04 when pgv asked for it, so branch databases of
+  pagila2 can be created). pgv and the test databases use template0, so nothing else sees it, but
+  `test_branch_databases_come_from_template1...` skips itself while it is there: to run it, a superuser
+  runs `DROP EXTENSION vector` in template1 first and `CREATE EXTENSION vector VERSION '0.8.7'` after.
 * **Fresh copy:** `.\scripts\trial\reset_pagila.ps1` (or `-Name pagila2` for a second copy). Superuser `pgv`
   only installs pgvector; the tables belong to the ordinary role `pgv_app`, which is also what pgv uses.
 * **Size:** 71 tables (21 real ones + 1 partitioned `payment` with monthly partitions), 7 views,

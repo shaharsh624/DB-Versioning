@@ -53,7 +53,9 @@ class _Databases:
     def create(self, prefix: str = "pgv_test") -> str:
         name = f"{prefix}_{uuid.uuid4().hex[:12]}"
         with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
-            c.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+            # template0, like pgv itself: whatever an admin installed in template1 (an extension, say) must not
+            # leak into the tests' databases
+            c.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
         self.created.append(name)
         return make_conninfo(ADMIN_DSN, dbname=name)
 
