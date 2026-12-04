@@ -95,6 +95,8 @@ def schema_diff(old: Schema, new: Schema) -> list[SchemaChange]:
     out: list[SchemaChange] = []
     if old.name != new.name:
         out.append(SchemaChange("schema", old.name, "changed", f"name {old.name!r} -> {new.name!r}"))
+    _keyed(old.extensions, new.extensions, "extension", "", out,       # decision 71
+           lambda a, b: "; ".join(_field_changes(a, b)))
     _keyed(old.enums, new.enums, "enum", "", out,
            lambda a, b: "" if a == b else f"labels {list(a)} -> {list(b)}")
     _keyed(old.domains, new.domains, "domain", "", out,

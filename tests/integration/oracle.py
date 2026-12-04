@@ -51,6 +51,9 @@ def schema_fingerprint(dsn: str, schema: str = "public") -> dict[str, list]:
             "enums": q("""SELECT t.typname, array_agg(e.enumlabel ORDER BY e.enumsortorder)::text
                           FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
                           WHERE t.typnamespace = %(s)s::regnamespace GROUP BY 1 ORDER BY 1"""),
+            # Phase 6b: which extensions exist, at which version, where (the whole database, not one schema)
+            "extensions": q("""SELECT extname, extversion, extnamespace::regnamespace::text FROM pg_extension
+                               WHERE %(s)s::text IS NOT NULL ORDER BY 1"""),
         }
 
 

@@ -40,7 +40,7 @@ from pgv.core import tracking
 from pgv.core.restorer import load_table, verify_loaded, load_commit
 from pgv.errors import RepositoryError
 from pgv.postgres.connection import ensure_pinned
-from pgv.postgres.ddl import post_data, pre_data, require_server_features
+from pgv.postgres.ddl import check_extension_members, post_data, pre_data, require_server_features
 from pgv.postgres.objects import ordered
 from pgv.postgres.schema import capture_schema, chosen_keys_of, encode_schema, pin_search_path
 from pgv.storage.object_store import ObjectStore
@@ -152,8 +152,12 @@ def reset_database(store: ObjectStore, commit_hash: str, conn: psycopg.Connectio
                 if current.enums:
                     conn.execute(sql.SQL("DROP TYPE {}").format(sql.SQL(", ").join(
                         sql.Identifier(ns, e) for e in current.enums)))
+                for name in reversed(list(current.extensions)):    # decision 71: no longer used by the
+                    if name not in schema.extensions:              # commit (no CASCADE: anything still
+                        conn.execute(sql.SQL("DROP EXTENSION {}").format(sql.Identifier(name)))   # using it refuses)
                 for stmt in pre_data(schema):
                     conn.execute(stmt)
+                check_extension_members(conn, schema)      # decision 71
                 rows = sum(load_table(conn, store, schema, q, e) for q, e in manifest.tables.items())
                 for stmt in post_data(schema):
                     conn.execute(stmt)

@@ -35,8 +35,10 @@ from pgv.core.chunks import LineDigest, bucket_range, decode_chunk
 from pgv.core.manifest import Commit, Manifest, decode_commit, decode_manifest
 from pgv.errors import DataIntegrityError, ManifestFormatError, RestoreTargetNotEmptyError
 from pgv.postgres.connection import ensure_pinned, server_major
-from pgv.postgres.ddl import post_data, pre_data, require_server_features
-from pgv.postgres.schema import Schema, capture_schema, chosen_keys_of, decode_schema, encode_schema, pin_search_path
+from pgv.postgres.ddl import check_extension_members, post_data, pre_data, require_server_features
+from pgv.postgres.schema import (
+    Schema, capture_schema, chosen_keys_of, decode_schema, encode_schema, not_member, pin_search_path,
+)
 from pgv.storage.object_store import ObjectKind, ObjectStore
 
 _SYSTEM_SCHEMAS = "('pg_catalog', 'information_schema')"
@@ -78,18 +80,26 @@ def load_commit(store: ObjectStore, commit_hash: str) -> LoadedCommit:
     return LoadedCommit(commit_hash, commit, manifest, schema, schema_blob)
 
 
-def assert_empty(conn: psycopg.Connection) -> None:
+def assert_empty(conn: psycopg.Connection, schema: Schema | None = None) -> None:
+    """Nothing of the user's in the database.  An extension's own objects do not count when `schema` (the
+    commit's) records that extension (decision 71: a superuser may have installed it, there or in
+    template1); any other extension does."""
+    expected = sorted(schema.extensions) if schema is not None else []
     rows = conn.execute(f"""
         SELECT what, count(*) FROM (
             SELECT 'relation' AS what FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname NOT IN {_SYSTEM_SCHEMAS} AND n.nspname NOT LIKE 'pg\\_toast%%'
-               AND n.nspname NOT LIKE 'pg\\_temp\\_%%'
+               AND n.nspname NOT LIKE 'pg\\_temp\\_%%' AND {not_member('pg_class', 'c.oid')}
             UNION ALL SELECT 'type' FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
              WHERE n.nspname NOT IN {_SYSTEM_SCHEMAS} AND n.nspname NOT LIKE 'pg\\_toast%%'
-               AND n.nspname NOT LIKE 'pg\\_temp\\_%%'
+               AND n.nspname NOT LIKE 'pg\\_temp\\_%%' AND {not_member('pg_type', 't.oid')}
+               -- the array type of an extension's type belongs to that type, not to the extension
+               AND NOT (t.typcategory = 'A' AND t.typelem <> 0 AND NOT {not_member('pg_type', 't.typelem')})
             UNION ALL SELECT 'function' FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-             WHERE n.nspname NOT IN {_SYSTEM_SCHEMAS}) x
-        GROUP BY what ORDER BY what""", ()).fetchall()
+             WHERE n.nspname NOT IN {_SYSTEM_SCHEMAS} AND {not_member('pg_proc', 'p.oid')}
+            UNION ALL SELECT 'extension' FROM pg_extension x
+             WHERE x.extname <> 'plpgsql' AND x.extname <> ALL (%s::text[])) x
+        GROUP BY what ORDER BY what""", (expected,)).fetchall()
     if rows:
         found = ", ".join(f"{n} {w}(s)" for w, n in rows)
         raise RestoreTargetNotEmptyError(f"restore target is not empty ({found}); restore only into a new, "
@@ -109,11 +119,12 @@ def restore(store: ObjectStore, commit_hash: str, conn: psycopg.Connection) -> R
     conn.commit()                                    # start from a clean transaction state
     try:
         with conn.transaction():
-            assert_empty(conn)
+            assert_empty(conn, schema)
             require_server_features(conn, schema)
             pin_search_path(conn, schema.name)
             for stmt in pre_data(schema):
                 conn.execute(stmt)
+            check_extension_members(conn, schema)      # decision 71
             for qname, entry in manifest.tables.items():
                 result.rows += load_table(conn, store, schema, qname, entry)
             for stmt in post_data(schema):

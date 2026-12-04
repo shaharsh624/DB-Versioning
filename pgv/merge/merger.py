@@ -126,7 +126,7 @@ def merge_heads(repo, scratch_ws: Workspace, branch: str, head: str, theirs: str
     # recorded BEFORE it exists, so `doctor` can find and drop it if this process dies
     if op_id is not None:
         repo.meta.set_operation_detail(op_id, f"branch={branch} scratch={scratch}")
-    scratch_ws._create_database(scratch)
+    scratch_ws._create_database(scratch, merged_schema)
     scratch_dsn = make_conninfo(scratch_ws.server_dsn, dbname=scratch)
     try:
         with connect(scratch_dsn) as conn:

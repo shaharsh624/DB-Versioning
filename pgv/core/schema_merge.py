@@ -25,7 +25,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pgv.postgres.objects import KINDS
-from pgv.postgres.schema import Column, GeneratedColumn, Schema, Table
+from pgv.postgres.schema import Column, Extension, GeneratedColumn, Schema, Table, order_extensions
 
 T = TypeVar("T")
 _ABSENT: Any = None
@@ -49,6 +49,8 @@ def _describe(v: object) -> str:
                f"{f' IDENTITY {v.identity}' if v.identity else ''}"
     if isinstance(v, GeneratedColumn):
         return f"{v.type} GENERATED ALWAYS AS ({v.expression}) {v.kind.upper()}{' NOT NULL' if v.not_null else ''}"
+    if isinstance(v, Extension):
+        return f"version {v.version} in schema {v.schema}"
     for attr in ("definition", "labels"):
         if hasattr(v, attr):
             return str(getattr(v, attr))
@@ -121,6 +123,8 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
     if not (base.name == ours.name == theirs.name):
         return None, [SchemaConflict("schema", ours.name, f"the three versions are of different schemas "
                                      f"({base.name!r}, {ours.name!r}, {theirs.name!r})")]
+    # decision 71: an extension is one item; both adding the same version is fine, different versions conflict
+    extensions = _merge_keyed(base.extensions, ours.extensions, theirs.extensions, "extension", "", conflicts)
     enums = _merge_keyed(base.enums, ours.enums, theirs.enums, "enum", "", conflicts)
     seqs = _merge_keyed(base.sequences, ours.sequences, theirs.sequences, "sequence", "", conflicts)
     domains = _merge_keyed(base.domains, ours.domains, theirs.domains, "domain", "", conflicts)
@@ -158,4 +162,5 @@ def merge_schemas(base: Schema, ours: Schema, theirs: Schema) -> tuple[Schema | 
     # creation order: ours' order, then theirs' additions (a domain is based on an EARLIER one)
     order = [n for n in ours.domains if n in domains] + [n for n in theirs.domains if n in domains
                                                            and n not in ours.domains]
-    return Schema(ours.name, enums, seqs, tables, {n: domains[n] for n in order}, dict(sorted(objects.items()))), []
+    return Schema(ours.name, enums, seqs, tables, {n: domains[n] for n in order}, dict(sorted(objects.items())),
+                  order_extensions(extensions)), []

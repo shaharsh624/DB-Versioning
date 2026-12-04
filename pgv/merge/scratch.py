@@ -26,7 +26,7 @@ from psycopg import sql
 
 from pgv.merge.three_way import MergeConflict, MergePlan, _split_idents, foreign_keys
 from pgv.postgres.connection import ensure_pinned
-from pgv.postgres.ddl import post_data, pre_data, require_server_features
+from pgv.postgres.ddl import check_extension_members, post_data, pre_data, require_server_features
 from pgv.postgres.schema import pin_search_path
 
 MAX_REPORTED = 20          # per constraint: enough to act on, without flooding the screen
@@ -49,6 +49,7 @@ def build(plan: MergePlan, conn: psycopg.Connection) -> list[MergeConflict]:
             pin_search_path(conn, schema.name)
             for stmt in pre_data(schema):
                 conn.execute(stmt)
+            check_extension_members(conn, schema)      # decision 71
             for q in plan.tables:
                 try:
                     with conn.transaction():   # a savepoint: a DOMAIN rule is checked while loading

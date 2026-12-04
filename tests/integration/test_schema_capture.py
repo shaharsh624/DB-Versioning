@@ -238,7 +238,8 @@ REFUSED = [
      "depends on sequence other.s outside schema"),
     ("CREATE TABLE t (id int PRIMARY KEY, a int, b int); CREATE STATISTICS st ON a, b FROM t", "extended statistics"),
     ("CREATE COLLATION mycoll (provider = icu, locale = 'und')", "collation"),
-    ("CREATE EXTENSION pgcrypto", "extension pgcrypto"),
+    ("CREATE EXTENSION ltree; CREATE TABLE t (id int PRIMARY KEY, q lquery)",          # decision 71: an
+     "type lquery is not supported (it is a type of extension ltree"),                  # untested extension type
 ]
 
 

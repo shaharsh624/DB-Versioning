@@ -37,6 +37,8 @@ from pgv.core.restorer import load_commit
 from pgv.core.status import StatusReport
 from pgv.errors import RepositoryError, UnsupportedSchemaError
 from pgv.postgres.connection import connect, database_identity, drop_database
+from pgv.postgres.ddl import superuser_only
+from pgv.postgres.schema import Schema
 
 _BAD_BRANCH = re.compile(r"[\s\x00-\x1f\x7f]")
 MAX_BRANCH = 200
@@ -234,16 +236,48 @@ class Workspace:
                 self.repo.meta.delete_branch(self.repo.id, branch, head)
             raise
 
-    def _create_database(self, name: str) -> None:
-        """An EMPTY database (template0) with the init database's encoding and locale."""
+    def _create_database(self, name: str, schema: Schema | None = None) -> None:
+        """An EMPTY database (template0) with the init database's encoding and locale.
+
+        Decision 71: when `schema` needs an extension this user cannot create (one that is not "trusted"
+        needs a superuser), the database is copied from template1 instead, IF a superuser installed the
+        extension there at the recorded version (PostgreSQL's usual way to give every new database an
+        extension).  Otherwise this refuses before creating anything, saying what to ask the superuser."""
         settings = self._template_settings()
+        template = "template0"
+        if schema is not None and schema.extensions:
+            with psycopg.connect(self.server_dsn) as c:
+                blocked = [e for e in schema.extensions.values() if superuser_only(c, e)]
+            if blocked:
+                with psycopg.connect(make_conninfo(self.server_dsn, dbname="template1")) as t1:
+                    present = {n: (v, s) for n, v, s in t1.execute(
+                        "SELECT x.extname, x.extversion, n.nspname FROM pg_extension x "
+                        "JOIN pg_namespace n ON n.oid = x.extnamespace")}
+                    t1_settings = t1.execute("SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM "
+                                             "pg_database WHERE datname = 'template1'").fetchone()
+                missing = [e for e in blocked if present.get(e.name) != (e.version, e.schema)]
+                if missing:
+                    raise UnsupportedSchemaError(schema.name, [
+                        f"extension {e.name} {e.version}: only a superuser can create it (it is not a \"trusted\" "
+                        f"extension), and pgv makes this new database itself as an ordinary user. Ask a superuser "
+                        f"to install it ONCE in template1, which pgv then copies new databases from: psql -d "
+                        f"template1 -c \"CREATE EXTENSION {e.name} VERSION '{e.version}' SCHEMA {e.schema}\""
+                        + (f" (template1 has version {present[e.name][0]} in schema {present[e.name][1]})"
+                           if e.name in present else "")
+                        for e in missing])
+                if tuple(t1_settings) != tuple(settings):
+                    raise UnsupportedSchemaError(schema.name, [
+                        f"template1 holds the needed extension(s), but its encoding/locale {tuple(t1_settings)} "
+                        f"differs from the repository database's {tuple(settings)}, so new databases cannot be "
+                        f"copied from it"])
+                template = "template1"
         with psycopg.connect(self.server_dsn, autocommit=True) as admin:
-            admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING {} LC_COLLATE {} LC_CTYPE {}").format(
-                sql.Identifier(name), *(sql.Literal(v) for v in settings)))
+            admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {} ENCODING {} LC_COLLATE {} LC_CTYPE {}").format(
+                sql.Identifier(name), sql.Identifier(template), *(sql.Literal(v) for v in settings)))
 
     def _create_worktree(self, branch: str, head: str, database: str | None) -> Worktree:
         name = database or self._free_name(database_name_for(self.repo.info.name, branch))
-        self._create_database(name)
+        self._create_database(name, load_commit(self.repo.store, head).schema)
         dsn = make_conninfo(self.server_dsn, dbname=name)
         try:
             self.repo.restore(head, dsn)

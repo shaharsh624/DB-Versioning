@@ -30,20 +30,104 @@ from psycopg import sql
 
 from pgv.errors import UnsupportedSchemaError
 from pgv.postgres.objects import ordered
-from pgv.postgres.schema import GeneratedColumn, Schema, Sequence
+from pgv.postgres.schema import Extension, GeneratedColumn, Schema, Sequence, extension_members_digest
 
 _KIND_ORDER = {"p": 0, "u": 1, "x": 2}        # keys first; CHECK and FK are emitted separately
 
 
 def require_server_features(conn, schema: Schema) -> None:
     """Refuse, before anything is created, a schema the target server cannot build (decision 70:
-    VIRTUAL generated columns exist only on PostgreSQL 18+)."""
+    VIRTUAL generated columns exist only on PostgreSQL 18+; decision 71: every extension available
+    at the recorded version, and creatable by this user)."""
     major = int(conn.execute("SHOW server_version_num").fetchone()[0]) // 10000
     virtual = sorted(f"{t.name}.{g.name}" for t in schema.tables.values() for g in t.generated if g.kind == "virtual")
-    if virtual and major < 18:
+    problems = [f"column {c}: a VIRTUAL generated column needs PostgreSQL 18 or later (this server is {major})"
+                for c in virtual] if major < 18 else []
+    problems += extension_problems(conn, schema)
+    if problems:
+        raise UnsupportedSchemaError(schema.name, problems)
+
+
+def extension_problems(conn, schema: Schema) -> list[str]:
+    """Why the extensions of `schema` cannot be created in the database behind `conn` (decision 71).
+    An extension already there must have exactly the recorded version and schema (no automatic
+    ALTER EXTENSION UPDATE); a missing one must be installable at that version by the current user:
+    a "trusted" extension needs the CREATE right on the database, any other one a superuser."""
+    if not schema.extensions:
+        return []
+    db, superuser, can_create = conn.execute(
+        "SELECT current_database(), (SELECT rolsuper FROM pg_roles WHERE rolname = current_user), "
+        "has_database_privilege(current_database(), 'CREATE')").fetchone()
+    installed = {n: (v, s) for n, v, s in conn.execute(
+        "SELECT x.extname, x.extversion, n.nspname FROM pg_extension x "
+        "JOIN pg_namespace n ON n.oid = x.extnamespace")}
+    out = []
+    for e in schema.extensions.values():
+        if e.name in installed:
+            version, where = installed[e.name]
+            if version != e.version:
+                out.append(f"extension {e.name}: the commit needs version {e.version}, this database has "
+                           f"{version} (pgv does not change an extension's version; use a database with "
+                           f"{e.version}, or update the source and commit again)")
+            elif where != e.schema:
+                out.append(f"extension {e.name}: the commit needs it in schema {e.schema}, this database has "
+                           f"it in {where}")
+            continue
+        row = conn.execute("SELECT trusted, superuser FROM pg_available_extension_versions "
+                           "WHERE name = %s AND version = %s", (e.name, e.version)).fetchone()
+        if row is None:
+            have = [v for (v,) in conn.execute("SELECT version FROM pg_available_extension_versions "
+                                               "WHERE name = %s ORDER BY 1", (e.name,))]
+            out.append(f"extension {e.name}: version {e.version} is not installed on this server"
+                       + (f" (its files offer {', '.join(have)})" if have else
+                          " (the extension's files are missing: install them on the server first)"))
+            continue
+        trusted, needs_super = row
+        if superuser:
+            continue
+        if needs_super and not trusted:
+            out.append(f"extension {e.name} {e.version}: only a superuser can create it (it is not a "
+                       f"\"trusted\" extension). Ask one to run, in database {db}: CREATE EXTENSION "
+                       f"{e.name} VERSION '{e.version}' SCHEMA {e.schema}; (or to install it in template1, "
+                       f"so that every new database pgv makes starts with it)")
+        elif not can_create:
+            out.append(f"extension {e.name} {e.version}: creating it needs the CREATE right on database {db}")
+    return out
+
+
+def check_extension_members(conn, schema: Schema) -> None:
+    """After the extensions are created: each one must own exactly the objects it owned where the commit was
+    made (Extension.members).  It does not when an object was added to it there (ALTER EXTENSION ADD: that
+    object would be lost here) or taken out of it, or when the server's extension files differ."""
+    bad = [e.name for e in schema.extensions.values() if extension_members_digest(conn, e.name) != e.members]
+    if bad:
         raise UnsupportedSchemaError(schema.name, [
-            f"column {c}: a VIRTUAL generated column needs PostgreSQL 18 or later (this server is {major})"
-            for c in virtual])
+            f"extension {n}: once created here it does not own the same objects as in the database the commit "
+            f"was made from (were objects added to it with ALTER EXTENSION ... ADD, or taken out with ... DROP? "
+            f"Or are the extension's files on this server different?). pgv does not version an object that "
+            f"belongs to an extension, so it would be lost; nothing was restored" for n in bad])
+
+
+def superuser_only(conn, e: Extension) -> bool:
+    """True when the current user could NOT create extension `e` in a new database: it is not a "trusted"
+    extension (so it needs a superuser) and the user is not one."""
+    row = conn.execute("""
+        SELECT v.superuser AND NOT v.trusted AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+        FROM pg_available_extension_versions v WHERE v.name = %s AND v.version = %s""",
+                       (e.name, e.version)).fetchone()
+    return bool(row and row[0])
+
+
+def create_extensions(schema: Schema) -> list[sql.Composable]:
+    """CREATE EXTENSION for every recorded extension, requirements first (decision 71).  IF NOT EXISTS:
+    one already there was checked by extension_problems() to have the recorded version and schema."""
+    out: list[sql.Composable] = []
+    for e in schema.extensions.values():
+        if e.schema != schema.name:
+            out.append(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(e.schema)))
+        out.append(sql.SQL("CREATE EXTENSION IF NOT EXISTS {} WITH SCHEMA {} VERSION {}").format(
+            sql.Identifier(e.name), sql.Identifier(e.schema), sql.Literal(e.version)))
+    return out
 
 
 def _sequence_options(s: Sequence, *, with_type: bool) -> sql.Composed:
@@ -60,6 +144,7 @@ def _sequence_options(s: Sequence, *, with_type: bool) -> sql.Composed:
 def pre_data(schema: Schema) -> list[sql.Composable]:
     ns = schema.name
     out: list[sql.Composable] = [sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(ns))]
+    out += create_extensions(schema)           # decision 71: before anything that may use their types
     for name, labels in schema.enums.items():
         out.append(sql.SQL("CREATE TYPE {} AS ENUM ({})").format(
             sql.Identifier(ns, name), sql.SQL(", ").join(sql.Literal(lbl) for lbl in labels)))

@@ -46,7 +46,7 @@ from pgv.core.canonical import (
 from pgv.errors import ManifestFormatError, UnsupportedSchemaError
 from pgv.postgres.connection import ensure_pinned
 from pgv.postgres.objects import SchemaObject, capture_objects, decode_objects, encode_objects
-from pgv.postgres.serialization import SUPPORTED_BASE_TYPES, SUPPORTED_RANGE_TYPES
+from pgv.postgres.serialization import SUPPORTED_BASE_TYPES, SUPPORTED_EXTENSION_TYPES, SUPPORTED_RANGE_TYPES
 
 SCHEMA_FORMAT = "pgv-schema/1"
 INTEGER_KEY_TYPES = {"int2": "smallint", "int4": "integer", "int8": "bigint"}
@@ -173,6 +173,21 @@ class Domain:
 
 
 @dataclass(frozen=True)
+class Extension:
+    """CREATE EXTENSION name VERSION version SCHEMA schema (decision 71).  ONE item: the objects the extension
+    creates (pgvector: 121 functions, 6 types, 40 operators...) are not captured, they come back with it.
+    Its files must be installed on the server; pgv cannot ship them."""
+    name: str
+    version: str
+    schema: str                            # where its objects live (the versioned schema or another one)
+    requires: tuple[str, ...] = ()         # extensions it needs (created first), sorted
+    # SHA-256 of the sorted list of the objects it owns (pg_identify_object), so a restore can prove the
+    # recreated extension owns exactly the same ones: an object the user added to it (ALTER EXTENSION ADD)
+    # or took out of it would otherwise be lost or doubled without notice
+    members: str = ""
+
+
+@dataclass(frozen=True)
 class Schema:
     name: str
     enums: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -180,6 +195,7 @@ class Schema:
     tables: dict[str, Table] = field(default_factory=dict)
     domains: dict[str, Domain] = field(default_factory=dict)     # in creation order (dependencies first)
     objects: dict[str, SchemaObject] = field(default_factory=dict)  # functions, views, triggers... by key
+    extensions: dict[str, Extension] = field(default_factory=dict)  # in creation order (requirements first)
 
     def qualified(self, name: str) -> str:
         return f"{self.name}.{name}"
@@ -201,6 +217,9 @@ def encode_schema(s: Schema) -> bytes:
                             for d in s.domains.values()]
     if s.objects:            # likewise
         extra["objects"] = encode_objects(s.objects)
+    if s.extensions:         # likewise (decision 71)
+        extra["extensions"] = [{"name": e.name, "version": e.version, "schema": e.schema,
+                                "requires": list(e.requires), "members": e.members} for e in s.extensions.values()]
     return canonical_json({
         **extra,
         "format": SCHEMA_FORMAT,
@@ -233,6 +252,18 @@ def decode_schema(blob: bytes) -> Schema:
     d = parse_canonical(blob, "schema")
     domains_raw = d.pop("domains", []) if isinstance(d, dict) else []
     objects = decode_objects(d.pop("objects", []) if isinstance(d, dict) else [])
+    extensions: dict[str, Extension] = {}
+    for x in req_list(d.pop("extensions", []) if isinstance(d, dict) else [], "extensions"):
+        require_fields(x, {"name", "version", "schema", "requires", "members"}, "extension")
+        e = Extension(req_str(x["name"], "extension name"), req_str(x["version"], "extension version"),
+                      req_str(x["schema"], "extension schema"),
+                      tuple(req_str(r, "required extension") for r in req_list(x["requires"], "requires")),
+                      req_str(x["members"], "extension members digest"))
+        if e.name in extensions:
+            raise ManifestFormatError(f"extension {e.name} appears twice")
+        if not set(e.requires) <= set(extensions):
+            raise ManifestFormatError(f"extension {e.name} is listed before the extensions it requires")
+        extensions[e.name] = e
     d = require_fields(d, {"format", "name", "enums", "sequences", "tables"}, "schema")
     domains: dict[str, Domain] = {}
     for x in req_list(domains_raw, "domains"):
@@ -315,7 +346,7 @@ def decode_schema(blob: bytes) -> Schema:
             tables[n].column_order()
         except ValueError as exc:
             raise ManifestFormatError(str(exc)) from None
-    return Schema(req_str(d["name"], "schema name"), enums, seqs, tables, domains, objects)
+    return Schema(req_str(d["name"], "schema name"), enums, seqs, tables, domains, objects, extensions)
 
 
 # -- capture --------------------------------------------------------------------
@@ -345,9 +376,11 @@ def capture_schema(conn: psycopg.Connection, schema: str = "public", *,
     pin_search_path(conn, schema)
     problems: list[str] = []
     warnings: list[str] = []
+    needed: set[str] = set()                 # extensions in OTHER schemas that the schema uses (decision 71)
     _check_relations(conn, ns, problems, warnings)
     _check_other_objects(conn, ns, problems, warnings)
-    _check_external_dependencies(conn, ns, schema, problems)
+    _check_external_dependencies(conn, ns, schema, problems, needed)
+    extensions = _capture_extensions(conn, ns, needed, problems)
     enums = _capture_enums(conn, ns)
     domains = _capture_domains(conn, ns, problems, warnings)
     sequences = _capture_sequences(conn, ns, problems, warnings)
@@ -358,7 +391,53 @@ def capture_schema(conn: psycopg.Connection, schema: str = "public", *,
             problems.append(f"sequence {seq.name} is owned by {seq.owned_by[0]}, which is not a versioned table")
     if problems:
         raise UnsupportedSchemaError(schema, sorted(set(problems)))
-    return SchemaCapture(Schema(schema, enums, sequences, tables, domains, objects), sorted(set(warnings)))
+    return SchemaCapture(Schema(schema, enums, sequences, tables, domains, objects, extensions),
+                         sorted(set(warnings)))
+
+
+def not_member(catalog: str, oid: str) -> str:
+    """SQL: the object `oid` of `catalog` was NOT created by an extension (decision 71: an extension's own
+    objects are not captured one by one; they come back with the extension)."""
+    return (f"NOT EXISTS (SELECT 1 FROM pg_depend xd WHERE xd.classid = '{catalog}'::regclass "
+            f"AND xd.objid = {oid} AND xd.deptype = 'e')")
+
+
+def _capture_extensions(conn, ns: int, needed: set[str], problems: list[str]) -> dict[str, Extension]:
+    """Extensions installed in the schema, those in other schemas that the schema uses (`needed`), and
+    everything they require; in creation order.  plpgsql is part of every database and never listed."""
+    rows = {name: (version, schema, nsp, config, requires) for name, version, schema, nsp, config, requires in
+            conn.execute("""
+        SELECT x.extname, x.extversion, n.nspname, x.extnamespace, x.extconfig IS NOT NULL,
+               ARRAY(SELECT r.extname::text FROM pg_depend d JOIN pg_extension r ON r.oid = d.refobjid
+                     WHERE d.classid = 'pg_extension'::regclass AND d.objid = x.oid
+                       AND d.refclassid = 'pg_extension'::regclass ORDER BY 1)
+        FROM pg_extension x JOIN pg_namespace n ON n.oid = x.extnamespace
+        WHERE x.extname <> 'plpgsql'""")}
+    wanted = {n for n, r in rows.items() if r[2] == ns} | (needed & set(rows))
+    todo = list(wanted)
+    while todo:                                    # what they require comes along
+        for r in rows[todo.pop()][4]:
+            if r not in wanted and r in rows:
+                wanted.add(r)
+                todo.append(r)
+    out: dict[str, Extension] = {}
+
+    def place(n: str, path: tuple[str, ...] = ()) -> None:
+        if n in out or n in path:
+            return
+        for r in rows[n][4]:
+            if r in rows:
+                place(r, path + (n,))
+        version, schema, _, config, requires = rows[n]
+        if config:
+            problems.append(f"extension {n}: it keeps data of its own in configuration tables (like PostGIS's "
+                            f"spatial_ref_sys), which pgv does not version: not supported")
+        if schema == "pg_catalog":
+            problems.append(f"extension {n} is installed in pg_catalog: not supported")
+        out[n] = Extension(n, version, schema, tuple(sorted(requires)), extension_members_digest(conn, n))
+    for n in sorted(wanted):
+        place(n)
+    return out
 
 
 _REL_KIND = {"v": "view", "m": "materialized view", "f": "foreign table", "c": "composite type",
@@ -371,10 +450,20 @@ def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) ->
                c.relforcerowsecurity, c.reloptions, c.reltablespace <> 0, c.relacl IS NOT NULL,
                c.relreplident::text,
                EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid OR i.inhparent = c.oid),
-               obj_description(c.oid, 'pg_class') IS NOT NULL
+               obj_description(c.oid, 'pg_class') IS NOT NULL,
+               (SELECT x.extname FROM pg_depend d JOIN pg_extension x ON x.oid = d.refobjid
+                WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
         FROM pg_class c WHERE c.relnamespace = %s ORDER BY c.relname""", (ns,)).fetchall()
     for (name, kind, persistence, is_partition, rls, force_rls, options, tablespace, acl, replident,
-         inherits, comment) in rows:
+         inherits, comment, extension) in rows:
+        if extension is not None:
+            # an extension's own table or sequence holds rows that are the extension's business (and
+            # its "configuration tables" hold the user's): not versioned.  Its other relations (views,
+            # composite types) come back with the extension.
+            if kind in ("r", "p", "S"):
+                problems.append(f"{'sequence' if kind == 'S' else 'table'} {name}: it belongs to extension "
+                                f"{extension}, and pgv does not version an extension's own rows: not supported")
+            continue
         if kind in ("v", "m", "c"):             # captured by objects.py (views; composite types, decision 56)
             if acl:
                 warnings.append(f"{_REL_KIND[kind]} {name}: GRANTs are not preserved")
@@ -405,11 +494,12 @@ def _check_relations(conn, ns: int, problems: list[str], warnings: list[str]) ->
 
 
 def _check_other_objects(conn, ns: int, problems: list[str], warnings: list[str]) -> None:
-    for (name, typtype) in conn.execute("""
+    for (name, typtype) in conn.execute(f"""
             SELECT t.typname, t.typtype::text FROM pg_type t
             WHERE t.typnamespace = %s AND t.typtype NOT IN ('e', 'd')    -- enums, domains: captured
               AND NOT (t.typtype = 'b' AND t.typcategory = 'A')   -- automatic array types
               AND t.typtype <> 'c'      -- row types of tables; standalone composites are reported as relations
+              AND {not_member('pg_type', 't.oid')}
             ORDER BY 1""", (ns,)):
         what = {"d": "domain", "r": "range type", "m": "multirange type", "b": "base type"}.get(typtype, "type")
         if typtype in ("m", "r"):
@@ -427,12 +517,10 @@ def _check_other_objects(conn, ns: int, problems: list[str], warnings: list[str]
                                   ("pg_ts_config", "cfgnamespace", "text search configuration"),
                                   ("pg_ts_dict", "dictnamespace", "text search dictionary"),
                                   ("pg_statistic_ext", "stxnamespace", "extended statistics object")):
-        n = conn.execute(f"SELECT count(*) FROM {catalog} WHERE {column} = %s", (ns,)).fetchone()[0]
+        n = conn.execute(f"SELECT count(*) FROM {catalog} o WHERE {column} = %s "
+                         f"AND {not_member(catalog, 'o.oid')}", (ns,)).fetchone()[0]
         if n:
             problems.append(f"{n} {what}(s) defined in the schema: not supported")
-    for (name,) in conn.execute("""
-            SELECT e.extname FROM pg_extension e WHERE e.extnamespace = %s ORDER BY 1""", (ns,)):
-        problems.append(f"extension {name} is installed in the schema: extensions are not supported")
     n = conn.execute("SELECT count(*) FROM pg_default_acl WHERE defaclnamespace = %s", (ns,)).fetchone()[0]
     if n:
         warnings.append("ALTER DEFAULT PRIVILEGES for the schema are not preserved")
@@ -442,27 +530,35 @@ def _check_other_objects(conn, ns: int, problems: list[str], warnings: list[str]
         warnings.append(f"type {name}: GRANTs are not preserved")
 
 
-def _check_external_dependencies(conn, ns: int, schema: str, problems: list[str]) -> None:
+def _check_external_dependencies(conn, ns: int, schema: str, problems: list[str], needed: set[str]) -> None:
     """Anything in the schema that depends on an object in ANOTHER schema
     (except PostgreSQL's built-in pg_catalog) cannot be restored on its own:
-    a sequence or table elsewhere, an extension's type or operator class..."""
-    rows = conn.execute("""
+    a sequence or table elsewhere, a type or function of another schema...
+    Except (decision 71) an object an EXTENSION created there: then the extension is needed (`needed`)
+    and comes back with the schema.  An extension's own objects are its business and not checked."""
+    rows = conn.execute(f"""
         WITH ours(classid, objid) AS (
-            SELECT 'pg_class'::regclass, oid FROM pg_class WHERE relnamespace = %(ns)s
-            UNION ALL SELECT 'pg_type'::regclass, oid FROM pg_type WHERE typnamespace = %(ns)s
+            SELECT 'pg_class'::regclass, oid FROM pg_class c WHERE relnamespace = %(ns)s
+                      AND {not_member('pg_class', 'c.oid')}
+            UNION ALL SELECT 'pg_type'::regclass, oid FROM pg_type t WHERE typnamespace = %(ns)s
+                      AND {not_member('pg_type', 't.oid')}
             UNION ALL SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE connamespace = %(ns)s
             UNION ALL SELECT 'pg_attrdef'::regclass, d.oid FROM pg_attrdef d
                       JOIN pg_class c ON c.oid = d.adrelid WHERE c.relnamespace = %(ns)s
             UNION ALL SELECT 'pg_rewrite'::regclass, r.oid FROM pg_rewrite r
                       JOIN pg_class c ON c.oid = r.ev_class WHERE c.relnamespace = %(ns)s
-            UNION ALL SELECT 'pg_proc'::regclass, oid FROM pg_proc WHERE pronamespace = %(ns)s
+            UNION ALL SELECT 'pg_proc'::regclass, oid FROM pg_proc p WHERE pronamespace = %(ns)s
+                      AND {not_member('pg_proc', 'p.oid')}
             UNION ALL SELECT 'pg_trigger'::regclass, t.oid FROM pg_trigger t
                       JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = %(ns)s
                       AND NOT (t.tgname IN ('pgv_track', 'pgv_track_truncate') AND EXISTS (SELECT 1 FROM pg_proc tp WHERE tp.oid = t.tgfoid AND tp.pronamespace = to_regnamespace('pgv_track')))
             UNION ALL SELECT 'pg_policy'::regclass, p.oid FROM pg_policy p
                       JOIN pg_class c ON c.oid = p.polrelid WHERE c.relnamespace = %(ns)s)
         SELECT DISTINCT (pg_identify_object(d.classid, d.objid, d.objsubid)).identity,
-               d.deptype::text, r.type, r.identity
+               d.deptype::text, r.type, r.identity,
+               (SELECT x.extname FROM pg_depend xe JOIN pg_extension x ON x.oid = xe.refobjid
+                WHERE xe.classid = d.refclassid AND xe.objid = d.refobjid AND xe.deptype = 'e'
+                  AND xe.refclassid = 'pg_extension'::regclass)
         FROM pg_depend d JOIN ours o ON o.classid = d.classid AND o.objid = d.objid,
              LATERAL pg_identify_object(d.refclassid, d.refobjid, d.refobjsubid) r
         WHERE d.deptype IN ('n', 'a', 'e', 'x')
@@ -470,27 +566,42 @@ def _check_external_dependencies(conn, ns: int, schema: str, problems: list[str]
           AND (d.deptype IN ('e', 'x')
                OR (r.schema IS NOT NULL AND r.schema NOT IN ('pg_catalog', quote_ident(%(schema)s))))
         ORDER BY 1, 4""", {"ns": ns, "schema": schema}).fetchall()
-    for obj, deptype, ref_type, ref in rows:
-        if deptype in ("e", "x"):
-            problems.append(f"{obj} belongs to extension {ref}: extensions are not supported")
+    for obj, deptype, ref_type, ref, extension in rows:
+        if deptype == "x":
+            problems.append(f"{obj} is marked as depending on {ref} (ALTER ... DEPENDS ON EXTENSION): not supported")
+        elif deptype == "e":
+            problems.append(f"{obj} was added to extension {ref} (ALTER EXTENSION ... ADD): not supported")
+        elif extension is not None:
+            needed.add(extension)                  # an extension's object in another schema: it comes along
         else:
             problems.append(f"{obj} depends on {ref_type} {ref} outside schema {schema!r}")
 
 
 def _capture_enums(conn, ns: int) -> dict[str, tuple[str, ...]]:
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT t.typname, array_agg(e.enumlabel::text ORDER BY e.enumsortorder)
         FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
-        WHERE t.typnamespace = %s GROUP BY t.typname""", (ns,)).fetchall()
+        WHERE t.typnamespace = %s AND {not_member('pg_type', 't.oid')} GROUP BY t.typname""", (ns,)).fetchall()
     out = {name: tuple(labels) for name, labels in rows}
-    for (name,) in conn.execute("""SELECT typname FROM pg_type WHERE typnamespace = %s AND typtype = 'e'
+    for (name,) in conn.execute(f"""SELECT typname FROM pg_type WHERE typnamespace = %s AND typtype = 'e'
+                                   AND {not_member('pg_type', 'pg_type.oid')}
                                    AND NOT EXISTS (SELECT 1 FROM pg_enum WHERE enumtypid = pg_type.oid)""", (ns,)):
         out[name] = ()                    # an enum with no labels yet is legal
     return dict(sorted(out.items()))
 
 
-def _type_ok(name: str, kind: str, nsp: int, ns: int, pg_catalog: int, domains_here: set[str]) -> bool:
+def type_extension_sql(oid: str) -> str:
+    """SQL: the name of the extension that created type `oid`, or NULL."""
+    return (f"(SELECT x.extname FROM pg_depend xt JOIN pg_extension x ON x.oid = xt.refobjid "
+            f"WHERE xt.classid = 'pg_type'::regclass AND xt.objid = {oid} AND xt.deptype = 'e' "
+            f"AND xt.refclassid = 'pg_extension'::regclass)")
+
+
+def _type_ok(name: str, kind: str, nsp: int, ns: int, pg_catalog: int, domains_here: set[str],
+             extension: str | None = None) -> bool:
     """Can a value of this (scalar) type be saved exactly?"""
+    if extension is not None:                     # decision 71: only the extension types pgv has tested
+        return kind == "b" and (extension, name) in SUPPORTED_EXTENSION_TYPES
     if nsp == pg_catalog:
         return (kind == "b" and name in SUPPORTED_BASE_TYPES) or (kind in ("r", "m") and name in SUPPORTED_RANGE_TYPES)
     return nsp == ns and (kind in ("e", "r", "m") or (kind == "d" and name in domains_here) or kind == "c")
@@ -499,24 +610,26 @@ def _type_ok(name: str, kind: str, nsp: int, ns: int, pg_catalog: int, domains_h
 def _capture_domains(conn, ns: int, problems: list[str], warnings: list[str]) -> dict[str, Domain]:
     """Domains of the schema, ordered so that a domain comes after the domain it is based on."""
     pg_catalog = conn.execute("SELECT 'pg_catalog'::regnamespace::oid").fetchone()[0]
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT t.oid, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull,
                pg_get_expr(t.typdefaultbin, 0), t.typcollation <> bt.typcollation,
                bt.typname, bt.typtype::text, bt.typnamespace, (bt.typcategory = 'A'),
-               et.typname, et.typtype::text, et.typnamespace, t.typacl IS NOT NULL
+               et.typname, et.typtype::text, et.typnamespace, t.typacl IS NOT NULL,
+               {type_extension_sql('coalesce(et.oid, bt.oid)')}
         FROM pg_type t
         JOIN pg_type bt ON bt.oid = t.typbasetype
         LEFT JOIN pg_type et ON et.oid = bt.typelem AND bt.typcategory = 'A'
-        WHERE t.typnamespace = %s AND t.typtype = 'd' ORDER BY t.typname""", (ns,)).fetchall()
+        WHERE t.typnamespace = %s AND t.typtype = 'd' AND {not_member('pg_type', 't.oid')}
+        ORDER BY t.typname""", (ns,)).fetchall()
     names = {r[1] for r in rows}
     found: dict[str, tuple[Domain, str | None]] = {}
     for (oid, name, base, not_null, default, collation, bname, bkind, bns, is_array,
-         ename, ekind, ens, acl) in rows:
+         ename, ekind, ens, acl, extension) in rows:
         where = f"domain {name}"
         sname, skind, sns = (ename, ekind, ens) if is_array else (bname, bkind, bns)
         ok = True
-        if not _type_ok(sname, skind, sns, ns, pg_catalog, names):
-            problems.append(f"{where}: its base type {base} is not supported")
+        if not _type_ok(sname, skind, sns, ns, pg_catalog, names, extension):
+            problems.append(f"{where}: its base type {base} is not supported" + _extension_note(extension))
             ok = False
         if collation:
             problems.append(f"{where}: a non-default collation is not supported")
@@ -659,7 +772,7 @@ def _chosen_key(conn, oid: int, schema: str, table: str, choice: tuple[str, tupl
 def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warnings,
                      generated_out: list[GeneratedColumn] | None = None) -> list[Column] | None:
     """The data columns; generated ones (decision 70) go to `generated_out`, with their positions."""
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity::text,
                a.attgenerated::text, pg_get_expr(d.adbin, d.adrelid),
                t.typname, t.typtype::text, t.typnamespace, (t.typcategory = 'A'),
@@ -668,7 +781,8 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
                -- PostgreSQL 18 stores an internal "pg_attver=<n>" entry in every column's options (it
                -- cannot be set by DDL and is not the user's): only the user's own options count
                EXISTS (SELECT 1 FROM unnest(a.attoptions) o WHERE o NOT LIKE 'pg\\_attver=%%'),
-               a.attacl IS NOT NULL, col_description(a.attrelid, a.attnum) IS NOT NULL
+               a.attacl IS NOT NULL, col_description(a.attrelid, a.attnum) IS NOT NULL,
+               {type_extension_sql('coalesce(et.oid, t.oid)')}
         FROM pg_attribute a
         JOIN pg_type t ON t.oid = a.atttypid
         LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
@@ -678,13 +792,18 @@ def _capture_columns(conn, oid: int, table: str, ns: int, enums, problems, warni
     ok = True
     pg_catalog = conn.execute("SELECT 'pg_catalog'::regnamespace::oid").fetchone()[0]
     for position, (col, type_sql, not_null, identity, generated, default, tname, tkind, tns, is_array,
-                   ename, ekind, ens, collation, storage, compression, options, acl, comment) in enumerate(rows):
+                   ename, ekind, ens, collation, storage, compression, options, acl, comment,
+                   extension) in enumerate(rows):
         where = f"column {table}.{col}"
         if generated and generated not in GENERATED_KINDS:
             problems.append(f"{where}: generated column kind {generated!r} is not supported")
             ok = False
         name, kind, nsp = (ename, ekind, ens) if is_array else (tname, tkind, tns)
-        if kind == "e":
+        if extension is not None:
+            if not _type_ok(name, kind, nsp, ns, pg_catalog, set(), extension):
+                problems.append(f"{where}: type {type_sql} is not supported" + _extension_note(extension))
+                ok = False
+        elif kind == "e":
             if nsp != ns:
                 problems.append(f"{where}: enum type {type_sql} is defined in another schema")
                 ok = False
@@ -834,3 +953,41 @@ def _capture_indexes(conn, oid: int, table: str, problems: list[str], warnings: 
             continue                       # recreated by its constraint
         out.append(Index(name, definition))
     return out
+
+
+def _extension_note(extension: str | None) -> str:
+    if extension is None:
+        return ""
+    tested = sorted(f"{t} ({e})" for e, t in SUPPORTED_EXTENSION_TYPES)
+    return (f" (it is a type of extension {extension}; pgv only accepts extension types whose values it has "
+            f"tested to round-trip exactly: {', '.join(tested)})")
+
+
+def order_extensions(extensions: dict[str, Extension]) -> dict[str, Extension]:
+    """Creation order: every extension after the ones it requires (stable: by name).  Used after a merge,
+    which combines extensions from two branches."""
+    out: dict[str, Extension] = {}
+
+    def place(n: str, path: tuple[str, ...] = ()) -> None:
+        if n in out or n in path or n not in extensions:
+            return
+        for r in extensions[n].requires:
+            place(r, path + (n,))
+        out[n] = extensions[n]
+    for n in sorted(extensions):
+        place(n)
+    return out
+
+
+def extension_members_digest(conn, name: str) -> str:
+    """SHA-256 of the sorted identities of every object extension `name` owns (Extension.members)."""
+    import hashlib
+    rows = conn.execute("""
+        SELECT (pg_identify_object(d.classid, d.objid, d.objsubid)).identity || ' (' ||
+               (pg_identify_object(d.classid, d.objid, d.objsubid)).type || ')'
+        FROM pg_depend d JOIN pg_extension x ON x.oid = d.refobjid
+        WHERE d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e' AND x.extname = %s""", (name,)).fetchall()
+    h = hashlib.sha256()
+    for (line,) in sorted(rows):              # sorted by Python, never by a collation
+        h.update(line.encode() + b"\n")
+    return h.hexdigest()
