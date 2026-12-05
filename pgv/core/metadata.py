@@ -597,6 +597,16 @@ class MetadataStore:
             return {r[0] for r in c.execute("SELECT commit_id FROM pgv_meta.commits WHERE repository_id = %s",
                                             (repo,))}
 
+    def commits_with_prefix(self, repo: UUID, prefix: str, limit: int = 11) -> list[str]:
+        """This repository's commit ids starting with `prefix` (lowercase hex only, so LIKE sees no
+        wildcards), at most `limit` of them."""
+        if not prefix or any(ch not in "0123456789abcdef" for ch in prefix):
+            raise ValueError("a commit id prefix is lowercase hexadecimal")
+        with self._connect() as c:
+            return [r[0] for r in c.execute(
+                "SELECT commit_id FROM pgv_meta.commits WHERE repository_id = %s AND commit_id LIKE %s"
+                " ORDER BY commit_id LIMIT %s", (repo, prefix + "%", limit))]
+
     # -- operations journal --------------------------------------------------------
     def start_operation(self, repo: UUID | None, kind: str, detail: str) -> int:
         with self._connect(autocommit=True) as c:      # visible immediately, survives a later failure

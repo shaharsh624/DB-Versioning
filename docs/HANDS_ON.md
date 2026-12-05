@@ -93,10 +93,12 @@ are never printed in pgv's logs; `diff` shows them on your screen because you as
 
 ## 3. Time travel
 
-Get the id of the first commit, rebuild it into the empty `pgv_demo_restore`, and look:
+Run `pgv log` and copy the short id of the first commit (the bottom one: the first 12 characters after
+`commit` are enough). Rebuild it into the empty `pgv_demo_restore`, and look:
 
 ```powershell
-$first = (pgv --json log | ConvertFrom-Json)[-1].id
+pgv log
+$first = "<paste the id here>"
 pgv restore $first --target "postgresql://$DemoUser@$DemoHostPort/pgv_demo_restore"
 Invoke-Sql pgv_demo_restore "SELECT title, price FROM product ORDER BY id;"
 Invoke-Sql pgv_demo_restore "SELECT count(*) FROM orders;"
@@ -111,9 +113,10 @@ result's fingerprint against the commit *before* it reports success. `verify` re
 and re-computes its SHA-256 fingerprint: it would catch a damaged or missing file. `show` lists what one
 commit changed compared with its parent.
 
-> **Known rough edge (trial note T17):** pgv prints short ids like `bec17867d0e0`, but `restore`,
-> `verify` and `show` accept only branch names or the full 64-character id. That is why the command
-> above takes the id from `pgv --json log`.
+A commit can be named by its full 64-character id or by its first 7 or more characters, as long as no
+other commit of the repository starts the same way (pgv lists the candidates if one does). A branch
+whose name looks like an id wins over the id, as in Git. In a script, take the full id instead:
+`(pgv --json log | ConvertFrom-Json)[-1].id`.
 
 ---
 
