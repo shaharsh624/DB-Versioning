@@ -130,6 +130,44 @@ def test_commit_moves_the_branch_and_is_recorded(repo, source, meta):
         repo.resolve("nope")
 
 
+def record_fake_commit(meta, repo_id, commit_id):
+    """A row in the commit records only (no object): enough to make an id prefix ambiguous."""
+    with psycopg.connect(meta._dsn) as c:
+        c.execute("INSERT INTO pgv_meta.commits (repository_id, commit_id, manifest_id, message, author,"
+                  " committed_at, pg_major) VALUES (%s, %s, %s, 'fake', 'test', now(), 16)",
+                  (repo_id, commit_id, "0" * 64))
+
+
+def other_id(commit, keep):
+    """`commit` with everything after the first `keep` characters changed."""
+    return commit[:keep] + "".join("0" if ch != "0" else "1" for ch in commit[keep:])
+
+
+def test_a_commit_can_be_named_by_the_start_of_its_id(repo, source, meta, store, create_database):
+    r1 = repo.commit(source, "first", "me")
+    run(source, "INSERT INTO staff (name) VALUES ('new')")
+    r2 = repo.commit(source, "second", "me")
+    assert repo.resolve(r1.commit[:12]) == r1.commit                # what pgv prints
+    assert repo.resolve(r1.commit[:7].upper()) == r1.commit         # 7 is enough; case does not matter
+    assert repo.verify(r2.commit[:12]).ok
+    for short in (r1.commit[:6], "zz" + r1.commit[2:12]):           # too short, not an id
+        with pytest.raises(RepositoryError, match="first 7 or more characters"):
+            repo.resolve(short)
+    # another repository in the same records with a commit starting the same way does not count
+    other = Repository.init(meta, store, "other", create_database())[0]
+    record_fake_commit(meta, other.id, other_id(r1.commit, 12))
+    assert repo.resolve(r1.commit[:12]) == r1.commit
+    # a second commit of THIS repository starting the same way makes the short form ambiguous
+    record_fake_commit(meta, repo.id, other_id(r1.commit, 9))
+    with pytest.raises(RepositoryError, match="ambiguous: 2 commits") as exc:
+        repo.resolve(r1.commit[:8])
+    assert r1.commit[:16] in str(exc.value)
+    assert repo.resolve(r1.commit[:10]) == r1.commit                # more characters settle it
+    # a branch with the same spelling as an id prefix wins, as in Git
+    meta.create_branch(repo.id, r1.commit[:7], r2.commit)
+    assert repo.resolve(r1.commit[:7]) == r2.commit
+
+
 def test_nothing_to_commit(repo, source, meta):
     r1 = repo.commit(source, "first", "me")
     with pytest.raises(NothingToCommitError):

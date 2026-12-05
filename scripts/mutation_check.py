@@ -1220,6 +1220,27 @@ MUTANTS += [
      '                if False:',
      SK_TEST + 'test_other_keys_that_are_references_are_still_refused'),
 ]
+# Trial note T17: a commit named by the start of its id
+T17_TEST = 'tests/integration/test_repository.py::test_a_commit_can_be_named_by_the_start_of_its_id'
+MUTANTS += [
+    ('t17: an ambiguous id prefix takes the first match', 'pgv/core/repository.py',
+     '            if len(found) > 1:',
+     '            if False:',
+     T17_TEST),
+    ('t17: another repository\'s commits counted', 'pgv/core/metadata.py',
+     '"SELECT commit_id FROM pgv_meta.commits WHERE repository_id = %s AND commit_id LIKE %s"',
+     '"SELECT commit_id FROM pgv_meta.commits WHERE %s IS NOT NULL AND commit_id LIKE %s"',
+     T17_TEST),
+    ('t17: a 6-character prefix accepted', 'pgv/core/repository.py',
+     '_ID_PREFIX = re.compile(r"[0-9a-fA-F]{7,64}")',
+     '_ID_PREFIX = re.compile(r"[0-9a-fA-F]{1,64}")',
+     T17_TEST),
+    ('t17: a commit id prefix wins over a branch', 'pgv/core/repository.py',
+     '        head = self.meta.branch_head(self.id, ref)\n        if head is not None:',
+     '        head = None if _ID_PREFIX.fullmatch(ref) else self.meta.branch_head(self.id, ref)\n'
+     '        if head is not None:',
+     T17_TEST),
+]
 # Only a server OLDER than 18 can show this refusal.
 OLD_SERVER_MUTANTS = [
     ('t6: a VIRTUAL column not refused on an older server', 'pgv/postgres/ddl.py',

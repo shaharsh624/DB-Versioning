@@ -23,6 +23,7 @@ Core logic only: no printing, no CLI.  Logging carries ids and counts only.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from pgv.postgres.schema import capture_schema, chosen_keys_of
 from pgv.storage.object_store import ObjectKind, ObjectStore, is_object_hash
 
 log = logging.getLogger("pgv")
+_ID_PREFIX = re.compile(r"[0-9a-fA-F]{7,64}")          # a commit id, or the start of one
 
 HEAD = object()          # "the branch's current head", as opposed to an explicit base commit
 
@@ -110,7 +112,9 @@ class Repository:
         return self.meta.branch_head(self.id, branch)
 
     def resolve(self, ref: str) -> str:
-        """A branch name, a remote-tracking name (origin/main) or a full commit id -> commit id."""
+        """A branch name, a remote-tracking name (origin/main), a full commit id, or the start of one
+        (at least 7 characters, like the 12 pgv prints) that only one commit of this repository has
+        -> commit id.  A branch wins over a commit id prefix of the same spelling, as in Git."""
         head = self.meta.branch_head(self.id, ref)
         if head is not None:
             return head
@@ -119,7 +123,18 @@ class Repository:
             return tracked
         if is_object_hash(ref) and self.store.exists(ref):
             return ref
-        raise RepositoryError(f"{ref!r} is neither a branch of repository {self.info.name!r} nor a stored commit")
+        if _ID_PREFIX.fullmatch(ref):                               # trial note T17
+            found = self.meta.commits_with_prefix(self.id, ref.lower())
+            if len(found) > 1:
+                many = len(found) > 10                              # at most 11 are fetched
+                shown = ", ".join(h[:16] for h in found[:10]) + (", ..." if many else "")
+                count = "more than 10" if many else str(len(found))
+                raise RepositoryError(f"commit id {ref!r} is ambiguous: {count} commits start with it ({shown});"
+                                      f" give more characters")
+            if len(found) == 1 and self.store.exists(found[0]):
+                return found[0]
+        raise RepositoryError(f"{ref!r} is neither a branch of repository {self.info.name!r} nor a stored commit"
+                              f" (a commit can be named by its id or the first 7 or more characters of it)")
 
     # -- chosen keys (decision 55) ----------------------------------------------------
     def chosen_keys(self, base: str | None) -> dict[str, tuple[str, tuple[str, ...]]]:
