@@ -6,9 +6,9 @@ Uses the test server from PGV_TEST_DSN (the ordinary login pgv_app) and creates:
   pgv_demo_shop         a small shop: customers, products, orders (serial keys, foreign keys, CHECK, UNIQUE)
   pgv_demo_meta         empty: pgv's metadata (the repository's history) for "you"
   pgv_demo_restore      empty: to restore old commits into
-  pgv_demo_remote_meta  empty: the metadata of a shared folder remote
   pgv_demo_bob_meta     empty: the metadata of a second person, Bob, who clones the repository
-  pgv_demo_server_meta  empty: the metadata of the team server (web UI chapter)
+  pgv_demo_server_meta  empty: the team server's records (users, repositories, merge requests)
+and the folders demo/you, demo/bob and demo/server (with the server's server.toml).
 
 Everything is a practice copy: EVERY database whose name starts with pgv_demo (including the branch
 databases pgv made, like pgv_demo_discount) is dropped first, and the demo/ folder (ignored by git) is
@@ -23,7 +23,7 @@ from pathlib import Path
 
 import psycopg
 from psycopg import sql
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 ADMIN = os.environ.get("PGV_TEST_DSN")
 if not ADMIN:
@@ -43,7 +43,7 @@ INSERT INTO product (title, price) VALUES ('Notebook', 3.50), ('Pen', 1.20), ('B
 INSERT INTO orders (customer_id, product_id, qty)
 SELECT 1 + i % 3, 1 + i % 3, 1 + i % 4 FROM generate_series(1, 200) i;
 """
-EMPTY = ("pgv_demo_meta", "pgv_demo_restore", "pgv_demo_remote_meta", "pgv_demo_bob_meta", "pgv_demo_server_meta")
+EMPTY = ("pgv_demo_meta", "pgv_demo_restore", "pgv_demo_bob_meta", "pgv_demo_server_meta")
 
 root = Path(__file__).resolve().parent.parent
 SUPER = os.environ.get("PGV_TEST_SUPERUSER_DSN")      # setup only: drops databases another role created
@@ -64,12 +64,22 @@ with psycopg.connect(make_conninfo(ADMIN, dbname="pgv_demo_shop")) as c:
     c.commit()
 demo = root / "demo"
 shutil.rmtree(demo, ignore_errors=True)   # a folder some window is standing in cannot be deleted on Windows...
-for sub in ("you", "bob"):
+for sub in ("you", "bob", "server"):
     (demo / sub).mkdir(parents=True, exist_ok=True)
 left = [p for p in demo.rglob("*") if p.is_file()]
 if left:                                  # ...which is harmless, but leftover files (an old .pgv\) are not
     sys.exit(f"could not delete {len(left)} file(s) under {demo} (is pgv serve still running, or a file open?); "
              "close it and rerun")
+# the team server's configuration: where it keeps its records and objects; no password, no key (pgv refuses them)
+at = conninfo_to_dict(ADMIN)
+login = f"postgresql://{at['user']}@{at.get('host', '127.0.0.1')}:{at.get('port', 5432)}"
+(demo / "server" / "server.toml").write_text(f"""[server]
+metadata_dsn = "{login}/pgv_demo_server_meta"
+store = "server-objects"
+scratch_dsn = "{login}/postgres"
+host = "127.0.0.1"
+port = 8470
+""", encoding="utf-8")
 print(f"dropped {len(old)} old practice database(s)")
 print("ready: pgv_demo_shop (3 customers, 3 products, 200 orders) and empty "
-      + ", ".join(EMPTY) + "; folders demo\\you and demo\\bob")
+      + ", ".join(EMPTY) + "; folders demo\\you, demo\\bob and demo\\server (with server.toml)")
