@@ -1,12 +1,18 @@
-"""Create (or re-create) a small demo for trying the pgv CLI by hand.
+"""Create (or re-create) the practice playground for docs/HANDS_ON.md.
 
     .venv\\Scripts\\python.exe scripts/demo_setup.py
 
-Uses the test server from PGV_TEST_DSN and creates:
-  pgv_demo_shop     a small shop: customers, products, orders (serial keys, FKs, CHECK, unique)
-  pgv_demo_meta     an empty database for pgv's metadata
-  pgv_demo_restore  an empty database to restore into
-Existing demo databases are dropped first.  Also removes demo/.pgv so `pgv init` starts fresh.
+Uses the test server from PGV_TEST_DSN (the ordinary login pgv_app) and creates:
+  pgv_demo_shop         a small shop: customers, products, orders (serial keys, foreign keys, CHECK, UNIQUE)
+  pgv_demo_meta         empty: pgv's metadata (the repository's history) for "you"
+  pgv_demo_restore      empty: to restore old commits into
+  pgv_demo_remote_meta  empty: the metadata of a shared folder remote
+  pgv_demo_bob_meta     empty: the metadata of a second person, Bob, who clones the repository
+  pgv_demo_server_meta  empty: the metadata of the team server (web UI chapter)
+
+Everything is a practice copy: EVERY database whose name starts with pgv_demo (including the branch
+databases pgv made, like pgv_demo_discount) is dropped first, and the demo/ folder (ignored by git) is
+emptied, so you can start over at any time.
 """
 from __future__ import annotations
 
@@ -21,7 +27,7 @@ from psycopg.conninfo import make_conninfo
 
 ADMIN = os.environ.get("PGV_TEST_DSN")
 if not ADMIN:
-    sys.exit("PGV_TEST_DSN is not set (run scripts/setup_test_postgres.ps1 -Docker first)")
+    sys.exit("PGV_TEST_DSN is not set: see 'Before you start' in docs/HANDS_ON.md")
 
 SHOP = """
 CREATE TABLE customer (id serial PRIMARY KEY, name text NOT NULL, email text NOT NULL UNIQUE);
@@ -37,15 +43,33 @@ INSERT INTO product (title, price) VALUES ('Notebook', 3.50), ('Pen', 1.20), ('B
 INSERT INTO orders (customer_id, product_id, qty)
 SELECT 1 + i % 3, 1 + i % 3, 1 + i % 4 FROM generate_series(1, 200) i;
 """
+EMPTY = ("pgv_demo_meta", "pgv_demo_restore", "pgv_demo_remote_meta", "pgv_demo_bob_meta", "pgv_demo_server_meta")
 
 root = Path(__file__).resolve().parent.parent
+SUPER = os.environ.get("PGV_TEST_SUPERUSER_DSN")      # setup only: drops databases another role created
 with psycopg.connect(ADMIN, autocommit=True) as c:
-    for db in ("pgv_demo_shop", "pgv_demo_meta", "pgv_demo_restore"):
-        c.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db)))
-        c.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db)))
+    old = [r[0] for r in c.execute("SELECT datname FROM pg_database WHERE datname LIKE 'pgv\\_demo%' ORDER BY 1")]
+    for db in old:
+        try:
+            c.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(db)))
+        except psycopg.errors.InsufficientPrivilege:
+            if not SUPER:
+                sys.exit(f"{db} belongs to another role: set PGV_TEST_SUPERUSER_DSN (see docs/HANDS_ON.md) and rerun")
+            with psycopg.connect(SUPER, autocommit=True) as s:
+                s.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(db)))
+    for db in ("pgv_demo_shop", *EMPTY):           # created by the ordinary login, which then owns them
+        c.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(db)))
 with psycopg.connect(make_conninfo(ADMIN, dbname="pgv_demo_shop")) as c:
     c.execute(SHOP)
     c.commit()
-shutil.rmtree(root / "demo" / ".pgv", ignore_errors=True)
-(root / "demo").mkdir(exist_ok=True)
-print("demo databases ready: pgv_demo_shop (3 customers, 3 products, 200 orders), pgv_demo_meta, pgv_demo_restore")
+demo = root / "demo"
+shutil.rmtree(demo, ignore_errors=True)   # a folder some window is standing in cannot be deleted on Windows...
+for sub in ("you", "bob"):
+    (demo / sub).mkdir(parents=True, exist_ok=True)
+left = [p for p in demo.rglob("*") if p.is_file()]
+if left:                                  # ...which is harmless, but leftover files (an old .pgv\) are not
+    sys.exit(f"could not delete {len(left)} file(s) under {demo} (is pgv serve still running, or a file open?); "
+             "close it and rerun")
+print(f"dropped {len(old)} old practice database(s)")
+print("ready: pgv_demo_shop (3 customers, 3 products, 200 orders) and empty "
+      + ", ".join(EMPTY) + "; folders demo\\you and demo\\bob")
