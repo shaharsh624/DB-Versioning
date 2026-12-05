@@ -44,8 +44,17 @@ function global:Invoke-Sql([string]$Db, [string]$Query) {
 function global:Connect-DemoServer([string]$User = "admin", [pscredential]$Credential) {
     if (-not $Credential) { $Credential = Get-Credential -UserName $User -Message "pgv server sign-in" }
     $body = @{ username = $Credential.UserName; password = $Credential.GetNetworkCredential().Password } | ConvertTo-Json
-    $r = Invoke-RestMethod -Method Post "$global:DemoServerUrl/api/v1/session" -ContentType application/json `
-        -Body $body -SessionVariable s
+    try {
+        $r = Invoke-RestMethod -Method Post "$global:DemoServerUrl/api/v1/session" -ContentType application/json `
+            -Body $body -SessionVariable s -ErrorAction Stop
+    } catch {
+        if (-not $_.Exception.Response) {       # no answer at all (an HTTP error such as 401 carries a response)
+            throw "no pgv server answers at $($global:DemoServerUrl): start it in the server window (docs/HANDS_ON.md, " +
+                  "0.2: . .\scripts\demo_env.ps1 -Person server, then pgv serve --config server.toml) and keep that window open"
+        }
+        $msg = try { ($_.ErrorDetails.Message | ConvertFrom-Json).error } catch { $_.ErrorDetails.Message }
+        throw "sign-in failed: $msg"
+    }
     $global:DemoSession = $s
     $global:DemoCsrf = $r.csrf_token        # the server wants it back on every change (protects against forged requests)
     "signed in as $($r.username)$(if ($r.is_admin) { ' (server administrator)' })"

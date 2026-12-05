@@ -73,7 +73,10 @@ pgv serve --config server.toml
 ```
 
 `create-admin` asks you to choose the administrator's password. The last command keeps running and prints
-`pgv server on http://127.0.0.1:8470`. Leave this window open; Ctrl+C stops the server.
+`pgv server on http://127.0.0.1:8470`. Leave this window open and type nothing more in it: the server runs only
+while that command runs, and Ctrl+C (or closing the window) stops it. Everything else happens in your window. If a
+helper later says "no pgv server answers", come back here and run `pgv serve --config server.toml` again (after
+`. .\scripts\demo_env.ps1 -Person server` if the window is new).
 
 **Underneath.**
 - **`server.toml`** says where the server keeps its records (`pgv_demo_server_meta`) and its objects
